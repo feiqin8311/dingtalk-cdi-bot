@@ -1242,12 +1242,13 @@ class CustomsDeclaration:
         if physical is None:
             physical = result_df
         else:
-            # 装箱单按货源地分行，且不受后面按 SKU 关联店铺的影响；整票合计仍取实箱汇总。
+            # 装箱单按货源地分行，箱数、毛重和体积仍取实箱汇总。
             self.packing_list_df = result_df
         self.shipping_details['TOTAL_QUANTITY'] = result_df['发货数量'].sum()
         self.shipping_details['TOTAL_PACKED_IN'] = physical['箱数'].sum()
         self.shipping_details['TOTAL_G.W'] = physical['箱子总毛重（kg）'].sum().round(2)
-        self.shipping_details['TOTAL_N.W'] = physical['共重净重KGS'].sum().round(2)
+        # 净重按拆分货源地后已保留两位小数的明细行合计。
+        self.shipping_details['TOTAL_N.W'] = result_df['共重净重KGS'].sum().round(2)
         self.shipping_details['TOTAL_MEAS'] = physical['体积'].sum().round(2)
         self.shipping_details['TOTAL_PRICE'] = result_df['总价'].sum().round(2)
         update_dominant_source_display(self.shipping_details, result_df)
@@ -1780,6 +1781,8 @@ class CustomsDeclaration:
                 elif row_idx <= 7 + data_row:
                     if col_idx == 1:
                         cell.alignment = _alignment(horizontal='center', vertical='center', wrap_text=True)
+                    elif col_idx == 4:
+                        cell.alignment = _alignment(horizontal='center', vertical='center', shrink_to_fit=True)
                     else:
                         cell.alignment = _alignment(horizontal='center', vertical='center')
                     cell.font = _font(name='Calibri', bold=True, size=11)
@@ -1793,7 +1796,7 @@ class CustomsDeclaration:
 
         # 设置列宽
         column_widths = {
-            'A': 18, 'B': 11, 'C': 22, 'D': 5.21,
+            'A': 18, 'B': 11, 'C': 22, 'D': 9,
             'E': 5.21, 'F': 5.21, 'G': 5.21,
             'H': 5.21, 'I': 12
         }

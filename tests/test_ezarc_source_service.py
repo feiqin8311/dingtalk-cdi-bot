@@ -300,7 +300,7 @@ def test_ezarc_packing_list_splits_by_source_without_double_counting_cartons():
         {'SKU': sku, '品名': '往复锯条', '发货数量': qty, '箱数': 1, '箱子毛重（kg）': weight,
          '总重量（kg）-箱子': weight, '总体积（m³）-箱子': volume,
          '箱子长度（cm）': 40, '箱子宽度（cm）': 25}
-        for sku, qty, weight, volume in [('MIXED', 100, 10, .05), ('EXTERNAL', 30, 5, .02)]
+        for sku, qty, weight, volume in [('MIXED', 200, 10.001, .05), ('EXTERNAL', 30, 5, .02)]
     ])
     details = pd.DataFrame({'SKU': packing['SKU'], '店铺': 'EZARC'})
     products = pd.DataFrame({
@@ -311,7 +311,7 @@ def test_ezarc_packing_list_splits_by_source_without_double_counting_cartons():
                            'HS CODE': '8202911000', '单位': '套'}])
     prices = pd.DataFrame({'*SKU': packing['SKU'], '申报单价': 2})
     allocations = {
-        'MIXED': SourceAllocation(80, 20, NANJING, '南京供应商'),
+        'MIXED': SourceAllocation(161, 39, NANJING, '南京供应商'),
         'EXTERNAL': SourceAllocation(0, 30, JIAXING, '嘉兴供应商'),
     }
     with patch.object(generator, 'get_basic_information', return_value=(packing, details, products)), \
@@ -327,10 +327,12 @@ def test_ezarc_packing_list_splits_by_source_without_double_counting_cartons():
         with patch.object(generator, 'add_images'):
             generator.add_packing_list_sheet('unused.xlsx', 'pictures', wb=book)
         rows = list(book['装箱单'].values)
-        items = [(row[1], row[3], row[5], row[7]) for row in rows if row[2] == 'Reciprocating Saw Blade']
-        assert items == [('MIXED', 20, 0, 2), ('MIXED', 80, 1, 8), ('EXTERNAL', 30, 1, 5)]
-        footer = {row[2]: row[3] for row in rows if row[2] in {'TOTAL QUANTITY:', 'TOTAL PACKED IN:'}}
-        assert footer == {'TOTAL QUANTITY:': 130, 'TOTAL PACKED IN:': 2}
+        items = [(row[1], row[3], row[5], row[7], row[8]) for row in rows if row[2] == 'Reciprocating Saw Blade']
+        assert items == [('MIXED', 39, 0, 1.95, 1.76), ('MIXED', 161, 1, 8.05, 7.25), ('EXTERNAL', 30, 1, 5, 4)]
+        footer = {row[2]: row[3] for row in rows
+                  if row[2] in {'TOTAL QUANTITY:', 'TOTAL PACKED IN:', 'TOTAL G.W.:', 'TOTAL N.W.:'}}
+        assert footer == {'TOTAL QUANTITY:': 230, 'TOTAL PACKED IN:': 2, 'TOTAL G.W.:': 15, 'TOTAL N.W.:': 13.01}
+        assert footer['TOTAL N.W.:'] == round(sum(item[4] for item in items), 2)
     finally:
         book.close()
 

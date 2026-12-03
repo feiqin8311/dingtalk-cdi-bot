@@ -518,6 +518,32 @@ class InvoiceRegisterTargetSelectionTests(unittest.TestCase):
         self.assertTrue(pd.isna(register_df.loc[2, "开票/报关品名"]))
 
 
+class CommercialInvoiceSheetTests(unittest.TestCase):
+    def test_quantity_column_has_room_for_large_numeric_quantities(self):
+        generator = CustomsDeclaration()
+        generator.shipping_details.update(generator.company_info[0])
+        generator.shipping_details.update(
+            recipient='Amazon', today='Dec.01,2026', invoice_number='INV-001',
+            mark='FBA', TOTAL_PRICE=160427.04,
+        )
+        generator.result_df = pd.DataFrame([{
+            'SKU': '802060', '报关中文品名': '往复锯条', '英文品名': 'Reciprocating Saw Blade',
+            'HS CODE': '8202911000', '发货数量': 18896, '单位': '套', '箱数': 389,
+            '包装种类': '纸箱', '申报单价': 8.49, '总价': 160427.04,
+        }])
+
+        wb = Workbook()
+        self.addCleanup(wb.close)
+        with patch.object(generator, 'add_images'):
+            generator.add_bill_sheet('unused.xlsx', '', wb=wb)
+
+        sheet = wb['发票']
+        self.assertEqual((sheet['D8'].value, sheet['D8'].data_type), (18896, 'n'))
+        self.assertEqual(sheet['E8'].value, 'SETS')
+        self.assertGreaterEqual(sheet.column_dimensions['D'].width, 8)
+        self.assertTrue(sheet['D8'].alignment.shrink_to_fit)
+
+
 class InvoiceCustomsDeclarationSheetTests(unittest.TestCase):
     def test_customs_declaration_mode_includes_invoice_number(self):
         generator = CustomsDeclaration()
