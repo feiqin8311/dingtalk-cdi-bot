@@ -257,7 +257,8 @@ class InvoiceRegisterTargetSelectionTests(unittest.TestCase):
                     "店铺": "EZARC",
                     "物流中心编码": "ONT6",
                     "发货单号": "SHIP-001",
-                    "发货仓库（单据）": " 杭州虚拟仓 ",
+                    "发货仓库（单据）": "多仓库发货",
+                    "发货仓库（单据明细）": " 杭州虚拟仓 ",
                     "物流商": "物流商A",
                 },
                 {
@@ -267,18 +268,27 @@ class InvoiceRegisterTargetSelectionTests(unittest.TestCase):
                     "店铺": "EZARC",
                     "物流中心编码": "ONT6",
                     "发货单号": "SHIP-002",
-                    "发货仓库（单据）": "义乌仓",
+                    "发货仓库（单据）": "杭州虚拟仓",
+                    "发货仓库（单据明细）": "义乌仓",
                     "物流商": "物流商A",
                 },
             ]
         )
 
+        blank_warehouse_packing_row = invoice_df.iloc[[0]].assign(SKU="SKU-3")
+        blank_warehouse_detail_row = invoice_details_df.iloc[[0]].assign(SKU="SKU-3", 发货单号=None)
+        blank_warehouse_detail_row[["发货仓库（单据）", "发货仓库（单据明细）"]] = None
+        invoice_df = pd.concat([invoice_df.iloc[[0]], blank_warehouse_packing_row, invoice_df.iloc[[1]]], ignore_index=True)
+        invoice_details_df = pd.concat(
+            [invoice_details_df.iloc[[0]], blank_warehouse_detail_row, invoice_details_df.iloc[[1]]], ignore_index=True
+        )
+
         with patch.object(generator, "_read_excel_cached", side_effect=[invoice_df, invoice_details_df]):
             result = generator.register_combined_invoice("invoice.xlsx")
 
-        self.assertEqual(result["发货仓库（单据）"].tolist(), ["工厂直发", "仓库发货"])
+        self.assertEqual(result["发货仓库（单据）"].tolist(), ["工厂直发", "仓库发货", "仓库发货"])
 
-    def test_register_combined_invoice_uses_document_warehouse_column_only(self):
+    def test_register_combined_invoice_requires_only_the_detail_warehouse_column(self):
         generator = CustomsDeclaration()
         invoice_df = pd.DataFrame([
             {
@@ -305,7 +315,6 @@ class InvoiceRegisterTargetSelectionTests(unittest.TestCase):
                 "店铺": "EZARC",
                 "物流中心编码": "ONT6",
                 "发货单号": "SHIP-001",
-                "发货仓库（单据）": "良品仓",
                 "发货仓库（单据明细）": " 杭州虚拟仓 ",
                 "物流商": "物流商A",
             },
@@ -314,11 +323,13 @@ class InvoiceRegisterTargetSelectionTests(unittest.TestCase):
         with patch.object(generator, "_read_excel_cached", side_effect=[invoice_df, invoice_details_df]):
             result = generator.register_combined_invoice("invoice.xlsx")
 
-        self.assertEqual(result.loc[0, "发货仓库（单据）"], "仓库发货")
+        self.assertEqual(result.loc[0, "发货仓库（单据）"], "工厂直发")
 
-        details_without_document_warehouse = invoice_details_df.drop(columns=["发货仓库（单据）"])
-        with patch.object(generator, "_read_excel_cached", side_effect=[invoice_df, details_without_document_warehouse]):
-            with self.assertRaisesRegex(ValueError, "发货单详情缺少“发货仓库（单据）”列"):
+        details_without_detail_warehouse = invoice_details_df.rename(
+            columns={"发货仓库（单据明细）": "发货仓库（单据）"}
+        )
+        with patch.object(generator, "_read_excel_cached", side_effect=[invoice_df, details_without_detail_warehouse]):
+            with self.assertRaisesRegex(ValueError, "发货单详情缺少“发货仓库（单据明细）”列"):
                 generator.register_combined_invoice("missing-warehouse.xlsx")
 
     def test_build_invoicing_register_df_for_sutong_deduplicates_sku_rows(self):
@@ -848,7 +859,7 @@ class InvoiceLumiyaCompanyInfoTests(unittest.TestCase):
                     "店铺": "TOLESA JP-JP",
                     "物流中心编码": "XJE2",
                     "发货单号": "SHIP-001",
-                    "发货仓库（单据）": "余杭新仓库",
+                    "发货仓库（单据明细）": "余杭新仓库",
                     "物流商": "浙江凯西国际货运代理有限公司",
                 }
             ]
@@ -1021,7 +1032,7 @@ class InvoiceLumiyaCompanyInfoTests(unittest.TestCase):
                     "店铺": "EZARC",
                     "物流中心编码": "ONT6",
                     "发货单号": "SHIP-001",
-                    "发货仓库（单据）": "杭州虚拟仓",
+                    "发货仓库（单据明细）": "杭州虚拟仓",
                     "物流商": "物流商A",
                 },
                 {
@@ -1031,7 +1042,7 @@ class InvoiceLumiyaCompanyInfoTests(unittest.TestCase):
                     "店铺": "EZARC",
                     "物流中心编码": "ONT6",
                     "发货单号": "SHIP-001",
-                    "发货仓库（单据）": "杭州虚拟仓",
+                    "发货仓库（单据明细）": "杭州虚拟仓",
                     "物流商": "物流商A",
                 },
             ]
@@ -1088,7 +1099,7 @@ class InvoiceLumiyaCompanyInfoTests(unittest.TestCase):
                     "物流商单号": "26TL066",
                     "店铺": "SIXPRAY EU-UK",
                     "物流中心编码": "LBA8",
-                    "发货仓库（单据）": "义乌仓",
+                    "发货仓库（单据明细）": "义乌仓",
                     "物流商": "堡森国际物流有限公司",
                 }
             ]
