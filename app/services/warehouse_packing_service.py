@@ -1,0 +1,967 @@
+"""US warehouse-separated packing and Excel export.
+
+Ported from dingtalk-bots/apps/lcl_bot/processor.py.
+Source snapshot SHA-256: c8651b50d446c305d7c2aa283505eb64c596f91bb090a5a4e8d6d286b0d52d0a
+The original grouping rules and result workbook layout are preserved.
+"""
+
+import logging
+import math
+import warnings
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.cell.cell import MergedCell
+from openpyxl.styles import Alignment, Border, Side
+
+logger = logging.getLogger(__name__)
+
+
+def parse_manual_packing_totals(cartons: str | int, volume: str | float) -> tuple[int, float]:
+    """Validate manually entered actual carton count and total CBM."""
+    try:
+        carton_count = int(str(cartons).strip())
+    except ValueError as exc:
+        raise ValueError('实际箱数必须为正整数。') from exc
+    if carton_count <= 0:
+        raise ValueError('实际箱数必须为正整数。')
+
+    try:
+        total_volume = float(volume)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('总体积（CBM）必须为大于 0 的数字。') from exc
+    if not math.isfinite(total_volume) or total_volume <= 0:
+        raise ValueError('总体积（CBM）必须为大于 0 的数字。')
+    return carton_count, total_volume
+
+
+def read_warehouse_packing_totals(path: str | Path) -> tuple[int, float]:
+    """Sum the visible carton rows in 拼箱计算结果, rounding CBM only after summing."""
+    headers = ('实际箱数', '单箱理论长', '单箱理论宽', '单箱理论高')
+    total_cartons = 0
+    total_cm3 = Decimal(0)
+    workbook = load_workbook(path, data_only=True, keep_links=False)
+    try:
+        if '拼箱计算结果' not in workbook.sheetnames:
+            raise ValueError('拼箱 Excel 缺少「拼箱计算结果」工作表。')
+        sheet = workbook['拼箱计算结果']
+        first_row = [str(cell.value).strip() for cell in sheet[1]]
+        if any(first_row.count(name) != 1 for name in headers):
+            raise ValueError(f'拼箱计算结果必须各有一列：{"、".join(headers)}。')
+        indices = [first_row.index(name) for name in headers]
+        for row in sheet.iter_rows(min_row=2):
+            cells = [row[index] for index in indices]
+            # The physical carton count is written once at each merged group's anchor.
+            if isinstance(cells[0], MergedCell) or all(cell.value is None for cell in row):
+                continue
+            numbers = []
+            for name, cell in zip(headers, cells):
+                try:
+                    value = Decimal(str(cell.value).strip())
+                except InvalidOperation as exc:
+                    raise ValueError(f'拼箱计算结果 {cell.coordinate} 的「{name}」不是有效数字。') from exc
+                is_count = name == headers[0]
+                if not value.is_finite() or (
+                    (value < 0 or value != value.to_integral_value()) if is_count else value <= 0
+                ):
+                    raise ValueError(f'拼箱计算结果 {cell.coordinate} 的「{name}」无效：{cell.value}。')
+                numbers.append(value)
+                if is_count and value == 0:
+                    break
+            if numbers[0] == 0:
+                continue
+            cartons, length, width, height = numbers
+            total_cartons += int(cartons)
+            total_cm3 += cartons * length * width * height
+    finally:
+        workbook.close()
+    if not total_cartons:
+        raise ValueError('拼箱计算结果没有可用的装箱记录。')
+    return total_cartons, float((total_cm3 / 1000000).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
+def generate_warehouse_packing_excel(invoice_path: str | Path, output_path: str | Path) -> pd.DataFrame:
+    """Write 拼箱计算结果 to the requested path and return the unmerged result rows.
+
+    The source workbook must contain 发货单详情 and 装箱信息.
+    """
+    invoice_path, output_path = Path(invoice_path), Path(output_path)
+    if invoice_path.resolve() == output_path.resolve() or (
+        output_path.exists() and invoice_path.samefile(output_path)
+    ):
+        raise ValueError("拼箱结果不能覆盖原始发货单。")
+    return _PackingBoxProcessor(invoice_path, output_path).process()
+
+
+class StyleManager:
+    THIN_BORDER = Border(
+        left=Side(style='thin'),
+        right=Side(style='thin'),
+        top=Side(style='thin'),
+        bottom=Side(style='thin')
+    )
+    LEFT_ALIGNMENT = Alignment(horizontal='left', vertical='center')
+    CENTER_ALIGNMENT = Alignment(horizontal='center', vertical='center')
+
+
+class UnitConverter:
+    M3_TO_CM3 = 1000000    # 立方米转立方厘米
+    KG_TO_G = 1000         # 千克转克
+
+
+class _PackingBoxProcessor:
+    """Pack SKUs by warehouse and export the packing result."""
+
+    def __init__(self, input_file_path, output_file_path):
+        """初始化拼箱处理器"""
+        # 文件路径配置
+        self.input_file_path = input_file_path
+        self.output_file_path = output_file_path
+
+        # 重量配置（单位：克）
+        self.target_weight = 14750
+        self.min_weight = 11500
+        self.max_weight = 18000
+        self.min_weight_limit = 10000
+        self.max_weight_limit = 18000
+        self.weight_step = 100
+
+        # 箱子尺寸配置（单位：厘米）
+        self.initial_box_length = 20
+        self.initial_box_width = 25
+        self.default_box_length = 30.0
+        self.default_box_width = 25.0
+        self.min_box_dimension = 15
+        self.max_box_dimension = 60
+        self.dimension_step = 3
+
+        # 其他配置
+        self.boxes_per_share = 5
+        self.min_boxes_for_split = 5
+        self.max_iteration = 100
+
+        # 列名配置
+        self.REQUIRED_COLUMNS = ['单品长（cm）', '单品宽（cm）', '单品高（cm）', '单份数量', '小组名称']
+        self.MERGE_COLUMNS = ['小组名称', '实际箱数', '单箱重量', '单箱体积', '单箱理论长', '单箱理论宽', '单箱理论高']
+        self.SPECIAL_GROUPS = ['单独装箱', '拆箱单独装']
+
+    def _is_eligible_for_non_integer_large_box_repacking(self, row) -> bool:
+        """判断SKU是否需要尝试按新规则重算箱规。"""
+        box_count = row.get("箱数")
+        quantity = row.get("发货数量")
+        per_box_quantity = row.get("单箱数量")
+        box_gross_weight = row.get("箱子毛重（kg）")
+
+        if any(pd.isna(value) for value in (box_count, quantity, per_box_quantity, box_gross_weight)):
+            return False
+
+        if box_count <= self.min_boxes_for_split:
+            return False
+
+        return not float(box_count).is_integer()
+
+    def _repack_non_integer_large_box_row(self, row):
+        """为大于5箱且非整箱的SKU寻找新的整数箱规。"""
+        if not self._is_eligible_for_non_integer_large_box_repacking(row):
+            return None
+
+        quantity = int(row["发货数量"])
+        original_per_box_quantity = float(row["单箱数量"])
+        original_box_gross_weight = float(row["箱子毛重（kg）"])
+        unit_gross_weight = original_box_gross_weight / original_per_box_quantity
+
+        for candidate_box_count in range(6, quantity + 1):
+            if quantity % candidate_box_count != 0:
+                continue
+
+            candidate_per_box_quantity = quantity // candidate_box_count
+            candidate_box_gross_weight = unit_gross_weight * candidate_per_box_quantity
+            if 5 <= candidate_box_gross_weight <= 18:
+                updated_row = row.copy()
+                updated_row["箱数"] = candidate_box_count
+                updated_row["单箱数量"] = candidate_per_box_quantity
+                updated_row["箱子毛重（kg）"] = candidate_box_gross_weight
+                updated_row["_force_packing"] = True
+                return updated_row
+
+        return None
+
+    def _apply_non_integer_large_box_repacking(self, invoice_df):
+        """批量应用大于5箱且非整箱SKU的自动重算箱规逻辑。"""
+        if "_force_packing" not in invoice_df.columns:
+            invoice_df = invoice_df.copy()
+            invoice_df["_force_packing"] = False
+        repacked_rows = []
+        failed_skus = []
+
+        for _, row in invoice_df.iterrows():
+            repacked_row = self._repack_non_integer_large_box_row(row)
+            if repacked_row is not None:
+                repacked_rows.append(repacked_row)
+                continue
+
+            if self._is_eligible_for_non_integer_large_box_repacking(row):
+                failed_skus.append(
+                    f"SKU={row.get('SKU', '')}, 发货数量={row.get('发货数量')}, "
+                    f"原单箱数量={row.get('单箱数量')}, 原单箱毛重={row.get('箱子毛重（kg）')}kg"
+                )
+            unchanged_row = row.copy()
+            if "_force_packing" not in unchanged_row.index:
+                unchanged_row["_force_packing"] = False
+            repacked_rows.append(unchanged_row)
+
+        if failed_skus:
+            details = "；".join(failed_skus)
+            raise ValueError(
+                "以下SKU无法自动重算为整数箱规（要求单箱数量为整数，且单箱毛重在5-18kg）："
+                f"{details}。请调整数量后重试，或上传人工拼箱结果。"
+            )
+
+        return pd.DataFrame(repacked_rows, columns=invoice_df.columns)
+
+    def _is_special_group_name(self, group_name):
+        """判断小组名称是否为特殊组（支持包含匹配）"""
+        if pd.isna(group_name):
+            return False
+        name = str(group_name)
+        return any(token in name for token in self.SPECIAL_GROUPS)
+
+    def merge_tail_with_non_packing(self, invoice_df, groups_list):
+        """
+        当尾组重量不达标时，贪心选取不拼箱SKU整体与尾组合并
+
+        Args:
+            invoice_df: 原始发货单数据（含不拼箱SKU）
+            groups_list: 当前分组结果
+
+        Returns:
+            new_groups_list: 更新后的分组列表
+            updated_invoice_df: 更新后的发货单（被使用的不拼箱SKU已移除）
+        """
+        if not groups_list:
+            logger.error("❌ 没有分组，无法调整")
+            return groups_list, invoice_df
+
+        last_group_name, last_group_skus, last_group_weight = groups_list[-1]
+
+        # 检查是否需要合并
+        if self.min_weight_limit <= last_group_weight <= self.max_weight_limit:
+            logger.info("✅ 尾组重量已在范围内（10000-18000g），无需合并")
+            return groups_list, invoice_df
+
+        logger.info(f"🔄 尾组重量 {last_group_weight:.0f}g 不在范围内（10000-18000g），尝试与不拼箱SKU合并...")
+
+        # 收集不拼箱SKU，计算每个SKU的总重量
+        non_packing_df = invoice_df[invoice_df["是否拼箱"] == "不拼箱"].copy()
+
+        if non_packing_df.empty:
+            logger.warning("⚠️ 没有不拼箱SKU可用于合并，保持原状")
+            return groups_list, invoice_df
+
+        # 计算每个不拼箱SKU的总重量（整体）
+        non_packing_df["总重量g"] = non_packing_df["箱子毛重（kg）"] * non_packing_df["箱数"] * 1000
+        # 按总重量从小到大排序，优先选取小的
+        non_packing_df = non_packing_df.sort_values("总重量g")
+
+        merged_weight = last_group_weight
+        merged_skus = list(last_group_skus)
+        used_sku_names = []
+
+        for _, row in non_packing_df.iterrows():
+            sku_total_weight = row["总重量g"]
+
+            # 检查合并后是否会超过上限
+            if merged_weight + sku_total_weight <= self.max_weight_limit:
+                merged_weight += sku_total_weight
+
+                # 将该SKU整体（所有箱）作为一个合并单元
+                sku_data = {
+                    "SKU": row["SKU"],
+                    "发货数量": row["发货数量"],
+                    "箱数": row["箱数"],
+                    "单品毛重（g）": row["单品毛重（g）"],
+                    "箱子毛重（kg）": row["箱子毛重（kg）"],
+                    "单品长（cm）": row.get("单品长（cm）", 0),
+                    "单品宽（cm）": row.get("单品宽（cm）", 0),
+                    "单品高（cm）": row.get("单品高（cm）", 0),
+                    "单份数量": row["发货数量"],  # 整体作为一份
+                    "单份总重量": sku_total_weight,
+                    "来源": "不拼箱合并",
+                }
+                merged_skus.append(sku_data)
+                used_sku_names.append(row["SKU"])
+
+                logger.info(f"   ✅ 合并 SKU {row['SKU']}（{row['箱数']}箱，{sku_total_weight:.0f}g），累计重量: {merged_weight:.0f}g")
+
+                # 检查是否已达标
+                if merged_weight >= self.min_weight_limit:
+                    logger.info(f"✅ 尾组合并成功，最终重量: {merged_weight:.0f}g")
+                    break
+
+        # 检查最终是否达标
+        if merged_weight < self.min_weight_limit:
+            logger.warning(f"⚠️ 合并后重量 {merged_weight:.0f}g 仍不达标，保持原状")
+            return groups_list, invoice_df
+
+        # 更新分组
+        new_group_name = f"{last_group_name}(混装)" if used_sku_names else last_group_name
+        groups_list[-1] = (new_group_name, merged_skus, merged_weight)
+
+        # 从发货单中移除已被使用的不拼箱SKU
+        updated_invoice_df = invoice_df[~invoice_df["SKU"].isin(used_sku_names)].copy()
+
+        logger.info(f"   已将 {len(used_sku_names)} 个不拼箱SKU移出单独装箱: {', '.join(str(s) for s in used_sku_names)}")
+
+        return groups_list, updated_invoice_df
+
+    def group_skus_by_weight(self, df, min_weight, max_weight):
+        """根据单份总重量组合SKU，每个小组总重量尽量落在范围内
+
+        策略：
+        1) 先用“降序 + best-fit”填充每组，尽量接近 max_weight
+        2) 再对低于 min_weight 的小组做再平衡（搬运/合并）
+        """
+        sku_list = df.to_dict('records')
+        sku_list.sort(key=lambda x: x['单份总重量'], reverse=True)
+
+        groups = []  # [{'skus': [...], 'weight': ...}]
+        while sku_list:
+            current = sku_list.pop(0)
+            group_skus = [current]
+            group_weight = current['单份总重量']
+
+            while True:
+                remaining = max_weight - group_weight
+                if remaining <= 0:
+                    break
+
+                best_idx = None
+                best_weight = -1
+                for i, sku in enumerate(sku_list):
+                    w = sku['单份总重量']
+                    if w <= remaining and w > best_weight:
+                        best_weight = w
+                        best_idx = i
+                        if w == remaining:
+                            break
+
+                if best_idx is None:
+                    break
+
+                chosen = sku_list.pop(best_idx)
+                group_skus.append(chosen)
+                group_weight += chosen['单份总重量']
+
+            groups.append({'skus': group_skus, 'weight': group_weight})
+
+        # 再平衡：尝试让低于 min_weight 的组达标
+        max_rebalance_rounds = 100
+        rounds = 0
+        while rounds < max_rebalance_rounds:
+            rounds += 1
+            under_idx = next((i for i, g in enumerate(groups) if g['weight'] < min_weight), None)
+            if under_idx is None:
+                break
+
+            receiver = groups[under_idx]
+            best_move = None
+            for j, donor in enumerate(groups):
+                if j == under_idx:
+                    continue
+                for k, sku in enumerate(donor['skus']):
+                    w = sku['单份总重量']
+                    if receiver['weight'] + w > max_weight:
+                        continue
+                    if donor['weight'] - w < min_weight:
+                        continue
+                    new_weight = receiver['weight'] + w
+                    key = (0 if new_weight >= min_weight else 1, abs(self.target_weight - new_weight))
+                    if best_move is None or key < best_move['key']:
+                        best_move = {'donor_idx': j, 'sku_idx': k, 'key': key}
+
+            if best_move:
+                donor = groups[best_move['donor_idx']]
+                sku = donor['skus'].pop(best_move['sku_idx'])
+                donor['weight'] -= sku['单份总重量']
+                receiver['skus'].append(sku)
+                receiver['weight'] += sku['单份总重量']
+                continue
+
+            # 如果无法搬运，则尝试合并整个小组
+            best_merge_idx = None
+            best_merge_key = None
+            for j, other in enumerate(groups):
+                if j == under_idx:
+                    continue
+                combined = receiver['weight'] + other['weight']
+                if combined > max_weight:
+                    continue
+                key = (0 if combined >= min_weight else 1, abs(self.target_weight - combined))
+                if best_merge_key is None or key < best_merge_key:
+                    best_merge_key = key
+                    best_merge_idx = j
+
+            if best_merge_idx is not None:
+                other = groups.pop(best_merge_idx)
+                receiver['skus'].extend(other['skus'])
+                receiver['weight'] += other['weight']
+                continue
+
+            # 无法再平衡，退出
+            break
+
+        groups_list = []
+        for idx, g in enumerate(groups, start=1):
+            groups_list.append((f"第{idx}组", g['skus'], g['weight']))
+
+        return groups_list
+
+    def find_optimal_grouping(self, df):
+        """寻找最优分组，动态调整范围直到找到合适的分组或达到极限"""
+        min_weight, max_weight = self.min_weight, self.max_weight
+        best_groups, best_score, best_min, best_max = None, float('inf'), 0, 0
+
+        while min_weight >= self.min_weight_limit and max_weight <= self.max_weight_limit:
+            groups_list = self.group_skus_by_weight(df, min_weight, max_weight)
+
+            out_of_range_count = sum(1 for _, _, w in groups_list if w < min_weight or w > max_weight)
+            if out_of_range_count == 0:
+                return groups_list, min_weight, max_weight
+
+            avg_deviation = sum(abs(w - self.target_weight) for _, _, w in groups_list) / len(groups_list) if groups_list else 0
+            score = out_of_range_count * 1000 + avg_deviation
+
+            if score < best_score:
+                best_score, best_groups, best_min, best_max = score, groups_list, min_weight, max_weight
+
+            min_weight -= self.weight_step
+            max_weight += self.weight_step
+
+        return best_groups, best_min, best_max
+
+    def calculate_volumes(self, merge_summary):
+        """计算单品体积、单份体积和单箱体积"""
+        if missing_columns := [col for col in self.REQUIRED_COLUMNS if col not in merge_summary.columns]:
+            logger.error(f"❌ 缺少必要列，无法计算体积: {missing_columns}")
+            return merge_summary
+
+        if '总体积（m³）-箱子' in merge_summary.columns and '单箱数量' in merge_summary.columns:
+            merge_summary['单品体积'] = merge_summary['总体积（m³）-箱子'] * UnitConverter.M3_TO_CM3 / merge_summary['单箱数量']
+        else:
+            merge_summary['单品体积'] = merge_summary['单品长（cm）'] * merge_summary['单品宽（cm）'] * merge_summary['单品高（cm）']
+
+        merge_summary['单份体积'] = merge_summary['单品体积'] * merge_summary['单份数量']
+
+        merge_summary = merge_summary.merge(
+            merge_summary.groupby('小组名称')['单份体积'].sum().reset_index().rename(columns={'单份体积': '单箱体积'}),
+            on='小组名称', how='left'
+        )
+
+        logger.info("✅ 体积计算完成：\n   - 单品体积：单品长×宽×高\n   - 单份体积：单品体积×单份数量\n   - 单箱体积：小组内所有单份体积合计")
+        return merge_summary
+
+    def calculate_box_dimensions(self, merge_summary):
+        """计算单箱理论尺寸"""
+        if '单箱体积' not in merge_summary.columns:
+            logger.error("❌ 缺少必要列：'单箱体积'，无法计算单箱理论尺寸")
+            return merge_summary
+
+        logger.info("📐 正在计算单箱理论尺寸...")
+        dimension_data = []
+
+        for group_name in merge_summary['小组名称'].unique():
+            box_volume = merge_summary[merge_summary['小组名称'] == group_name].iloc[0]['单箱体积']
+            box_length, box_width = self.initial_box_length, self.initial_box_width
+            box_height = box_volume / (box_length * box_width)
+
+            for _ in range(self.max_iteration):
+                if all(self.min_box_dimension <= dim <= self.max_box_dimension
+                       for dim in [box_length, box_width, box_height]):
+                    break
+
+                if box_height < self.min_box_dimension:
+                    box_length = max(self.min_box_dimension, box_length - self.dimension_step) if box_length > self.min_box_dimension else box_length
+                    box_width = max(self.min_box_dimension, box_width - self.dimension_step) if box_length <= self.min_box_dimension + 1 and box_width > self.min_box_dimension else box_width
+                elif box_height > self.max_box_dimension:
+                    box_length = min(self.max_box_dimension, box_length + self.dimension_step) if box_length < self.max_box_dimension else box_length
+                    box_width = min(self.max_box_dimension, box_width + self.dimension_step) if box_length >= self.max_box_dimension and box_width < self.max_box_dimension else box_width
+
+                box_height = box_volume / (box_length * box_width)
+
+            dimension_data.append({'小组名称': group_name, '单箱理论长': box_length, '单箱理论宽': box_width, '单箱理论高': box_height})
+            logger.info(f"   - {group_name}: 长={box_length:.1f}cm, 宽={box_width:.1f}cm, 高={box_height:.1f}cm")
+
+        merge_summary = merge_summary.merge(pd.DataFrame(dimension_data), on='小组名称', how='left')
+        logger.info("✅ 单箱理论尺寸计算完成")
+        return merge_summary
+
+    def _align_and_merge(self, data, merge_summary):
+        """对齐列并合并数据"""
+        if merge_summary.empty:
+            return data
+
+        for col in merge_summary.columns:
+            if col not in data.columns:
+                data[col] = None
+        data = data[merge_summary.columns]
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', category=FutureWarning)
+            return pd.concat([merge_summary, data], ignore_index=True)
+
+    def _add_special_data_to_summary(self, df, merge_summary, group_name, remark_filter):
+        """通用方法：将特殊数据添加到拼箱计算结果中"""
+        special_data = df[remark_filter].copy()
+
+        if special_data.empty:
+            return merge_summary
+
+        # 调整箱数和发货数量（仅用于拆箱数据）
+        if group_name == '拆箱单独装':
+            for index, row in special_data.iterrows():
+                original_box_count = row['箱数']
+                special_data.at[index, '箱数'] = original_box_count - 1
+                if original_box_count > 0:
+                    new_quantity = row['发货数量'] - row['发货数量'] / original_box_count
+                    special_data.at[index, '发货数量'] = new_quantity
+                    logger.info(f"   - SKU {row['SKU']}: 箱数 {original_box_count} → {original_box_count - 1}, 发货数量 {row['发货数量']} → {new_quantity}")
+
+        special_data['小组名称'] = group_name
+        special_data['单箱重量'] = special_data['箱子毛重（kg）'] * UnitConverter.KG_TO_G
+        special_data['单箱体积'] = special_data['总体积（m³）-箱子'] * UnitConverter.M3_TO_CM3
+        special_data['单箱理论长'] = special_data['箱子长度（cm）']
+        special_data['单箱理论宽'] = special_data['箱子宽度（cm）']
+        special_data['单箱理论高'] = special_data['箱子高度（cm）']
+        special_data['单份数量'] = special_data['单箱数量']
+        special_data['单份总重量'] = special_data['单份数量'] * special_data['单品毛重（g）']
+        special_data['单品体积'] = special_data['单品长（cm）'] * special_data['单品宽（cm）'] * special_data['单品高（cm）']
+        special_data['单份体积'] = special_data['单品体积'] * special_data['单份数量']
+
+        logger.info(f"✅ 已添加 {len(special_data)} 个{group_name}的SKU（使用原数据尺寸和重量）")
+        return self._align_and_merge(special_data, merge_summary)
+
+    def add_no_remark_data_to_summary(self, df, merge_summary):
+        """将全部数据中备注为空并且不拼箱的SKU添加到拼箱计算结果中"""
+        return self._add_special_data_to_summary(
+            df, merge_summary, '单独装箱',
+            (df['备注'].isna() | (df['备注'] == '')) & (df['是否拼箱'] == '不拼箱')
+        )
+
+    def validate_data_consistency(self, original_df, result_df):
+        """校验原始数据和拼箱计算结果的发货数量和箱数是否一致"""
+        if result_df.empty:
+            logger.info("ℹ️  拼箱计算结果为空，跳过数据一致性校验")
+            return True
+
+        original_total_quantity = original_df['发货数量'].sum()
+        original_total_boxes = original_df['箱数'].sum()
+        result_total_quantity = result_df['发货数量'].sum()
+        result_total_boxes = result_df['箱数'].sum()
+
+        quantity_match = abs(original_total_quantity - result_total_quantity) < 0.01
+        boxes_match = abs(original_total_boxes - result_total_boxes) < 0.01
+
+        if not (quantity_match and boxes_match):
+            raise ValueError("拼箱结果与原数据不一致，请检查逻辑！")
+
+        return True
+
+    def safe_save_data(self, merge_summary):
+        """将计算结果写入 Excel，并合并同组共用的箱规字段"""
+        with pd.ExcelWriter(self.output_file_path, engine='openpyxl') as writer:
+            data_to_save = merge_summary if not merge_summary.empty else pd.DataFrame({"提示": ["没有需要拼箱的SKU"]})
+            data_to_save.to_excel(writer, sheet_name='拼箱计算结果', index=False)
+
+            for sheet_name in writer.sheets:
+                worksheet = writer.sheets[sheet_name]
+
+                # 如果有小组名称列，则进行单元格合并
+                if not merge_summary.empty and '小组名称' in merge_summary.columns:
+                    header_row = [cell.value for cell in worksheet[1]]
+                    merge_col_indices = {col_name: header_row.index(col_name) + 1
+                                        for col_name in self.MERGE_COLUMNS if col_name in header_row}
+
+                    if '小组名称' in merge_col_indices:
+                        self._merge_group_cells(worksheet, merge_col_indices)
+
+                self._apply_worksheet_formatting(worksheet, merge_summary)
+
+    def _merge_group_cells(self, worksheet, merge_col_indices):
+        """合并小组单元格"""
+        group_col_idx = merge_col_indices['小组名称']
+        current_group = None
+        start_row = 2
+
+        for row_idx in range(2, worksheet.max_row + 2):
+            cell_value = worksheet.cell(row=row_idx, column=group_col_idx).value if row_idx <= worksheet.max_row else None
+
+            if cell_value != current_group:
+                if (current_group is not None and row_idx - start_row > 1
+                    and not self._is_special_group_name(current_group)):
+                    for col_idx in merge_col_indices.values():
+                        worksheet.merge_cells(start_row=start_row, start_column=col_idx,
+                                            end_row=row_idx - 1, end_column=col_idx)
+                current_group = cell_value
+                start_row = row_idx
+
+    def _apply_worksheet_formatting(self, worksheet, merge_summary):
+        """应用工作表格式"""
+        # 遍历所有单元格添加边框和对齐方式
+        for row in worksheet.iter_rows(min_row=1, max_row=worksheet.max_row,
+                                      min_col=1, max_col=worksheet.max_column):
+            for cell in row:
+                cell.border = StyleManager.THIN_BORDER
+
+                # 设置对齐方式
+                if not merge_summary.empty and '小组名称' in merge_summary.columns:
+                    header_row = [c.value for c in worksheet[1]]
+
+                    group_name_col_idx = header_row.index('小组名称') + 1 if '小组名称' in header_row else None
+                    if group_name_col_idx:
+                        row_group_name = worksheet.cell(row=cell.row, column=group_name_col_idx).value
+                    else:
+                        row_group_name = None
+
+                    is_merge_column = (cell.column <= len(header_row)
+                                      and header_row[cell.column - 1] in self.MERGE_COLUMNS)
+                    is_data_row = cell.row > 1
+                    is_special_group = self._is_special_group_name(row_group_name)
+
+                    cell.alignment = (StyleManager.CENTER_ALIGNMENT
+                                    if is_merge_column and is_data_row and not is_special_group
+                                    else StyleManager.LEFT_ALIGNMENT)
+                else:
+                    cell.alignment = StyleManager.LEFT_ALIGNMENT
+
+        # 自动调整列宽
+        for column in worksheet.columns:
+            column_letter = column[0].column_letter
+            max_length = max(len(str(cell.value)) if cell.value else 0 for cell in column)
+            worksheet.column_dimensions[column_letter].width = max(max_length + 2, 10)
+
+    @staticmethod
+    def _infer_actual_box_count(row):
+        """优先通过发货数量和单份数量反推实际箱数，回退到箱数字段。"""
+        quantity = row.get('发货数量')
+        units_per_box = row.get('单份数量')
+        if pd.notna(quantity) and pd.notna(units_per_box) and units_per_box not in (0, ""):
+            try:
+                value = float(quantity) / float(units_per_box)
+                if value > 0:
+                    rounded = int(round(value))
+                    if abs(value - rounded) < 1e-6:
+                        return rounded
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+
+        box_count = row.get('箱数')
+        if pd.notna(box_count):
+            try:
+                rounded = int(round(float(box_count)))
+                if rounded > 0:
+                    return rounded
+            except (TypeError, ValueError):
+                pass
+        return 0
+
+    def _add_actual_box_count_column(self, df):
+        """为结果表补充实际箱数列。"""
+        if df.empty:
+            df["实际箱数"] = []
+            return df
+        result = df.copy()
+        result["实际箱数"] = result.apply(self._infer_actual_box_count, axis=1)
+        return result
+
+    def _get_output_columns(self, include_warehouse=False):
+        """获取拼箱结果表输出列顺序。"""
+        output_columns = [
+            'SKU', '发货数量', '是否拼箱', '单份数量', '小组名称', '实际箱数',
+            '单箱重量', '单箱理论长', '单箱理论宽', '单箱理论高',
+        ]
+        if include_warehouse:
+            output_columns.insert(1, "发货仓库（单据）")
+        return output_columns
+
+    def _floor_non_integer_share_quantities(self, invoice_df):
+        """5份制拼箱：单份数量非整数则向下取整，发货数量改为单份数量×份数。"""
+        share_n = self.boxes_per_share
+        mask = invoice_df["是否拼箱"].eq("拼箱")
+        if "_force_packing" in invoice_df.columns:
+            mask &= ~invoice_df["_force_packing"].fillna(False).astype(bool)
+        qty = pd.to_numeric(invoice_df["发货数量"], errors="coerce")
+        share = qty / share_n
+        floored = np.floor(share + 1e-9)
+        need = mask & qty.notna() & (floored >= 1) & ((share - floored).abs() > 1e-6)
+        if need.any():
+            invoice_df.loc[need, "发货数量"] = floored[need] * share_n
+        return invoice_df
+
+    def _determine_units_per_box_for_packing(self, row):
+        """确定拼箱分组时每份应使用的数量。"""
+        if bool(row.get("_force_packing", False)):
+            return row.get("单箱数量")
+        return row.get("发货数量") / self.boxes_per_share
+
+    def _group_skus_by_compatible_box_count(self, lcl_df):
+        """按实际箱数隔离拼箱候选，避免不同箱数计划混入同一组。"""
+        if lcl_df.empty:
+            return []
+
+        working_df = lcl_df.copy()
+        working_df["_actual_box_count_key"] = working_df.apply(self._infer_actual_box_count, axis=1)
+
+        groups = []
+        for _, compatible_df in working_df.groupby("_actual_box_count_key", sort=False, dropna=False):
+            compatible_df = compatible_df.drop(columns=["_actual_box_count_key"])
+            part_groups, _, _ = self.find_optimal_grouping(compatible_df)
+            groups.extend(part_groups)
+
+        return self._renumber_groups(groups)
+
+    def _renumber_groups(self, groups):
+        """统一重排组名，避免分桶分组后出现重复的第1组。"""
+        renumbered = []
+        for index, (group_name, skus, group_weight) in enumerate(groups, start=1):
+            suffix = "(混装)" if "(混装)" in str(group_name) else ""
+            renumbered.append((f"第{index}组{suffix}", skus, group_weight))
+        return renumbered
+
+    def process(self):
+        """主处理函数 - 执行完整的拼箱处理流程"""
+        logger.info("=" * 50)
+        logger.info("开始处理拼箱数据...")
+        logger.info("=" * 50)
+
+        # 读取并预处理数据
+        invoice_df = self._load_and_preprocess_data()
+
+        # 按发货仓库（单据）拆分处理，同仓库SKU才拼箱
+        if "发货仓库（单据）" in invoice_df.columns:
+            merge_parts = []
+            for _, warehouse_df in invoice_df.groupby("发货仓库（单据）", dropna=False):
+                lcl_df = warehouse_df[warehouse_df["是否拼箱"] == "拼箱"].copy()
+                if not lcl_df.empty:
+                    part = self._process_packing_data(warehouse_df, lcl_df)
+                else:
+                    part = self._process_no_packing_data(warehouse_df)
+                if not part.empty:
+                    warehouse_value = warehouse_df["发货仓库（单据）"].iloc[0]
+                    if "发货仓库（单据）" not in part.columns:
+                        part["发货仓库（单据）"] = warehouse_value
+                    warehouse_label = (
+                        str(warehouse_value).strip()
+                        if pd.notna(warehouse_value) and str(warehouse_value).strip()
+                        else "未填写仓库"
+                    )
+                    if "小组名称" in part.columns:
+                        part["小组名称"] = part["小组名称"].apply(
+                            lambda name: f"{warehouse_label}-{name}" if str(name).strip() else warehouse_label
+                        )
+                merge_parts.append(part)
+            merge_summary = pd.concat(merge_parts, ignore_index=True) if merge_parts else pd.DataFrame()
+        else:
+            # 筛选需要拼箱的数据
+            lcl_df = invoice_df[invoice_df["是否拼箱"] == "拼箱"].copy()
+            if not lcl_df.empty:
+                merge_summary = self._process_packing_data(invoice_df, lcl_df)
+            else:
+                merge_summary = self._process_no_packing_data(invoice_df)
+
+        merge_summary = self._add_actual_box_count_column(merge_summary)
+        output_columns = self._get_output_columns(include_warehouse="发货仓库（单据）" in merge_summary.columns)
+        merge_summary = merge_summary[output_columns]
+
+        self.safe_save_data(merge_summary)
+
+        logger.info("=" * 50)
+        logger.info(f"✅ 拼箱处理完成！结果已保存至: {self.output_file_path}")
+        logger.info("=" * 50)
+
+        return merge_summary
+
+    @staticmethod
+    def _merge_invoice_with_pack_info(invoice_df, pack_info_df):
+        """按发货单号+SKU对齐装箱信息，避免同SKU跨仓笛卡尔积。"""
+        pack_cols = [
+            "SKU",
+            "总重量（kg）-箱子",
+            "总体积（m³）-箱子",
+            "箱子毛重（kg）",
+            "单箱数量",
+            "箱子长度（cm）",
+            "箱子宽度（cm）",
+            "箱子高度（cm）",
+        ]
+        merge_keys = ["SKU"]
+        if "发货单号" in invoice_df.columns and "发货单号" in pack_info_df.columns:
+            pack_info_df = pack_info_df.copy()
+            pack_info_df["发货单号"] = pack_info_df["发货单号"].ffill()
+            if invoice_df["发货单号"].notna().any() and pack_info_df["发货单号"].notna().any():
+                pack_cols = ["发货单号", *pack_cols]
+                merge_keys = ["发货单号", "SKU"]
+        return invoice_df.merge(pack_info_df[pack_cols], on=merge_keys, how="left")
+
+    def _load_and_preprocess_data(self):
+        """加载并预处理数据"""
+        # 读取发货单详情
+        invoice_df = pd.read_excel(self.input_file_path, sheet_name="发货单详情")
+        if "发货仓库（单据）" in invoice_df.columns:
+            # 合并单元格向下填充
+            invoice_df["发货仓库（单据）"] = invoice_df["发货仓库（单据）"].ffill()
+        if "发货单号" in invoice_df.columns:
+            invoice_df["发货单号"] = invoice_df["发货单号"].ffill()
+
+        # 新增列
+        invoice_df["备注"] = ""
+        if "品名" not in invoice_df.columns:
+            invoice_df["品名"] = ""
+
+        # 拆分包装规格
+        dimensions = invoice_df['包装规格'].str.split('x', expand=True)
+        # print(dimensions)
+        invoice_df['单品长（cm）'] = pd.to_numeric(dimensions[0], errors='coerce')
+        invoice_df['单品宽（cm）'] = pd.to_numeric(dimensions[1], errors='coerce')
+        invoice_df['单品高（cm）'] = pd.to_numeric(dimensions[2], errors='coerce')
+
+        # 更改列名
+        invoice_df.rename(columns={'发货量': '发货数量', '单品毛重': '单品毛重（g）'}, inplace=True)
+
+        # 读取并合并装箱信息
+        pack_info_df = pd.read_excel(self.input_file_path, sheet_name="装箱信息")
+
+        # 兼容CBM列名
+        if 'CBM（m³）-箱子' in pack_info_df.columns:
+            if '总体积（m³）-箱子' in pack_info_df.columns:
+                pack_info_df = pack_info_df.drop(columns=['总体积（m³）-箱子'])
+            pack_info_df.rename(columns={'CBM（m³）-箱子': '总体积（m³）-箱子'}, inplace=True)
+
+        invoice_df = self._merge_invoice_with_pack_info(invoice_df, pack_info_df)
+        # 重新计算箱数
+        invoice_df['箱数'] = invoice_df['发货数量'] / invoice_df['单箱数量']
+        invoice_df = self._apply_non_integer_large_box_repacking(invoice_df)
+
+        invoice_df = self._split_box_rows(invoice_df)
+        invoice_df['是否拼箱'] = invoice_df.apply(self._determine_packing_status, axis=1)
+        invoice_df = self._floor_non_integer_share_quantities(invoice_df)
+
+        base_columns = [
+            'SKU', '品名', '发货数量', '箱数', '单品毛重（g）', '箱子毛重（kg）', '单品长（cm）', '单品宽（cm）', '单品高（cm）',
+            '是否拼箱', '备注', '单箱数量', '总重量（kg）-箱子', '总体积（m³）-箱子', '箱子长度（cm）', '箱子宽度（cm）', '箱子高度（cm）',
+        ]
+        if "_force_packing" in invoice_df.columns:
+            base_columns.append("_force_packing")
+        if "发货仓库（单据）" in invoice_df.columns:
+            base_columns.insert(1, "发货仓库（单据）")
+        invoice_df = invoice_df[base_columns]
+        return invoice_df
+
+    def _determine_packing_status(self, row_or_box_count):
+        if isinstance(row_or_box_count, pd.Series):
+            if bool(row_or_box_count.get("_force_packing", False)):
+                return "拼箱"
+            box_count = row_or_box_count.get("箱数")
+        else:
+            box_count = row_or_box_count
+        if pd.isna(box_count):
+            return "拼箱"
+        if float(box_count).is_integer() and box_count >= self.min_boxes_for_split:
+            return "不拼箱"
+        return "拼箱"
+
+    def _split_box_rows(self, df):
+        """处理箱数，不再拆分整数和小数部分，直接保持原样"""
+        expanded_rows = []
+        for _, row in df.iterrows():
+            box_count = row.get('箱数')
+            per_box_quantity = row.get('单箱数量')
+
+            row_copy = row.copy()
+            # 如果发货数量缺失，用箱数计算
+            if pd.isna(row_copy.get('发货数量')) and not pd.isna(box_count) and not pd.isna(per_box_quantity):
+                row_copy['发货数量'] = box_count * per_box_quantity
+            expanded_rows.append(row_copy)
+
+        return pd.DataFrame(expanded_rows, columns=df.columns)
+
+    def _process_packing_data(self, invoice_df, lcl_df):
+        """处理需要拼箱的数据"""
+        # 在拼箱的情况下，单品毛重使用新规则：箱子毛重（kg）*1000 /单箱数量
+        lcl_df["单品毛重（g）"] = lcl_df["箱子毛重（kg）"] * 1000 / lcl_df["单箱数量"]
+
+        # 命中自动重算规则的SKU，直接按新单箱数量作为单份数量；其余保持原5份制逻辑。
+        lcl_df["单份数量"] = lcl_df.apply(self._determine_units_per_box_for_packing, axis=1)
+        # 计算单份总重量
+        lcl_df["单份总重量"] = lcl_df["单份数量"] * lcl_df["单品毛重（g）"]
+
+        used_groups = self._group_skus_by_compatible_box_count(lcl_df)
+
+        # 使用新的尾组合并逻辑：将尾组与不拼箱SKU整体合并
+        groups, invoice_df = self.merge_tail_with_non_packing(invoice_df, used_groups)
+        groups = self._renumber_groups(groups)
+
+        grouped_data = [{**sku, '小组名称': group_name, '单箱重量': group_weight}
+                       for group_name, skus, group_weight in groups for sku in skus]
+
+        merge_summary_grouped = pd.DataFrame(grouped_data).sort_values('小组名称')
+        merge_summary = self.calculate_volumes(merge_summary_grouped)
+        merge_summary = self.calculate_box_dimensions(merge_summary)
+        merge_summary = self.add_no_remark_data_to_summary(invoice_df, merge_summary)
+        self._validate_hangzhou_kongqi_volume(merge_summary)
+
+        # 打印分组信息
+        for group_name, skus, group_weight in groups:
+            in_range = "✅" if self.min_weight <= group_weight <= self.max_weight else "⚠️"
+            logger.info(f"   - {group_name}: {len(skus)} 个SKU, 总重量 {group_weight:.2f} g {in_range}")
+
+        if (out_of_range_count := sum(1 for _, _, w in groups if not (self.min_weight <= w <= self.max_weight))) > 0:
+            logger.warning(f"⚠️  注意：有 {out_of_range_count} 个小组的重量不在{self.min_weight}-{self.max_weight}g的理想范围内")
+
+        self.validate_data_consistency(invoice_df, merge_summary)
+
+        return self._add_actual_box_count_column(merge_summary)
+
+    def _validate_hangzhou_kongqi_volume(self, merge_summary):
+        """校验杭州虚拟仓且品名含开孔器的拼箱组单箱体积上限"""
+        if merge_summary.empty:
+            return
+
+        required_cols = {"发货仓库（单据）", "品名", "单箱体积", "小组名称"}
+        if not required_cols.issubset(set(merge_summary.columns)):
+            return
+
+        df = merge_summary.copy()
+        df["发货仓库（单据）"] = df["发货仓库（单据）"].astype(str).str.strip()
+        df["品名"] = df["品名"].astype(str)
+
+        target_mask = (df["发货仓库（单据）"] == "杭州虚拟仓") & df["品名"].str.contains("开孔器", na=False)
+        if "小组名称" in df.columns:
+            target_mask &= ~df["小组名称"].astype(str).apply(self._is_special_group_name)
+
+        if not target_mask.any():
+            return
+
+        target_groups = df.loc[target_mask, "小组名称"].dropna().unique().tolist()
+        if not target_groups:
+            return
+
+        volume_series = pd.to_numeric(df.loc[df["小组名称"].isin(target_groups), "单箱体积"], errors="coerce")
+        volume_by_group = volume_series.groupby(df.loc[df["小组名称"].isin(target_groups), "小组名称"]).max()
+
+        exceeded = volume_by_group[volume_by_group > 50000]
+        if exceeded.empty:
+            return
+
+        details = ", ".join(f"{name}: {vol:.0f}" for name, vol in exceeded.items())
+        raise ValueError(
+            "拼箱结果校验失败：杭州虚拟仓且品名含“开孔器”的拼箱组，单箱体积超过50000。"
+            f"超标组: {details}"
+        )
+
+    def _process_no_packing_data(self, invoice_df):
+        """处理不需要拼箱的数据"""
+        merge_summary = self.add_no_remark_data_to_summary(invoice_df, pd.DataFrame())
+        return merge_summary

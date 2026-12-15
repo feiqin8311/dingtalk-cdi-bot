@@ -235,6 +235,106 @@ def test_register_all_documents_writes_split_quantity_to_both_ezarc_sheets(tmp_p
         book.close()
 
 
+@pytest.mark.parametrize(('prices', 'expected_unit_price', 'expected_total'), [
+    ([0.8348, 0.8351], 1.01, 3.03),  # Exact average 1.005; rounding SKU subtotals gives 1.00.
+    ([0.829, 0.8351], 1.00, 3.00),   # Rounding freight-inclusive SKU unit prices first gives 1.01.
+])
+def test_us_lcl_rounds_declaration_unit_price_only_after_grouping(prices, expected_unit_price, expected_total):
+    generator = CustomsDeclaration()
+    generator.company_info_index = 0
+    generator.shipping_details.update(generator.company_info[0])
+    packing = pd.DataFrame({'SKU': ['A', 'B'], '品名': '锯片', '单箱数量': [1, 2], '箱数': 1})
+    details = pd.DataFrame({'SKU': packing['SKU'], '店铺': 'test'})
+    products = pd.DataFrame({
+        '*SKU': packing['SKU'], '报关中文品名': '锯片', '单品毛重(g)': 100, '材质': '钢',
+    })
+    names = pd.DataFrame([{'报关品名': '锯片', '英文品名': 'Saw Blade', 'HS CODE': '8202911000', '单位': '套'}])
+    declared_prices = pd.DataFrame({'*SKU': packing['SKU'], '申报单价': prices})
+
+    with patch.object(generator, 'get_basic_information', return_value=(packing, details, products)), \
+            patch.object(generator, '_get_product_name_df', return_value=names), \
+            patch.object(generator, 'process_declared_unit_price', return_value=declared_prices):
+        generator.lcl_situation('invoice.xlsx', 'products.xlsx', 'names.xlsx', 'sites.xlsx', lcl_us=True)
+
+    assert generator.result_df[['发货数量', '申报单价', '总价']].values.tolist() == [
+        [3, expected_unit_price, expected_total],
+    ]
+    assert generator.shipping_details['TOTAL_PRICE'] == expected_total
+
+
+def test_us_lcl_sums_sku_quantities_before_splitting_shared_cartons(tmp_path):
+    path = make_table(tmp_path)
+    original = path.read_bytes()
+    generator = CustomsDeclaration(maintenance_path=path)
+    generator.company_info_index = 0
+    generator.shipping_details.update(generator.company_info[0])
+    generator.shipping_details.update(brand='EZARC', invoice_number='26EA1', freight=0)
+    packing = pd.DataFrame([
+        {'发货单号': order, 'SKU': sku, '发货数量': qty, '箱数': 1, '品名': '锯片',
+         '箱子毛重（kg）': 15., '总重量（kg）-箱子': 15., 'CBM（m³）-箱子': .048,
+         '总体积（m³）-箱子': .048, '箱子长度（cm）': 40., '箱子宽度（cm）': 30.,
+         '箱子高度（cm）': 40., '单箱数量': qty}
+        for order, sku, qty in [
+            ('A', '200N', 1000), ('A', '100.0', 300), ('A', 'missing', 90),
+            ('B', '200N', 1000), ('C', '300N', 40),
+        ]
+    ])
+    details = pd.DataFrame({'SKU': packing['SKU'].unique(), '店铺': 'EZARC'})
+    details.loc[len(details)] = ['200N', 'OTHER']  # Multiple shop labels must not duplicate a declaration line.
+    products = pd.DataFrame({
+        '*SKU': ['100', '200N', '300N', 'missing'], '报关中文品名': '锯片', '单品毛重(g)': [10.05, 10, 10, 10],
+        '外箱规格长(cm)': 40, '外箱规格宽(cm)': 30, '外箱规格高(cm)': 40,
+        '单箱数量(pcs)': 300, '材质': ['金刚石', '钢', '钢', '钢'], '供应商名称': '原供应商',
+    })
+    names = pd.DataFrame([{'报关品名': '锯片', '英文品名': 'Saw Blade', 'HS CODE': '8202911000', '单位': '套'}])
+    prices = pd.DataFrame({'*SKU': products['*SKU'], '申报单价': 2})
+    packing.loc[packing['SKU'] == '100.0', '发货数量'] = 123  # A single row must also be recalculated.
+    with patch.object(generator, 'get_basic_information',
+                      side_effect=lambda *_: (packing.copy(), details.copy(), products.copy())), \
+            patch.object(generator, '_get_product_name_df', return_value=names), \
+            patch.object(generator, 'process_declared_unit_price', return_value=prices), \
+            patch.object(generator, 'calculate_shipping_costs'):
+        generator.lcl_situation('invoice.xlsx', 'products.xlsx', 'names.xlsx', 'sites.xlsx', lcl_us=True)
+        result = generator.result_df.set_index(['境内货源地', '是否含金刚石'])
+        assert result['发货数量'].to_dict() == {
+            (HANGZHOU_SOURCE, False): 1930, (HANGZHOU_SOURCE, True): 300,
+            (NANJING, False): 160, (JIAXING, False): 40,
+        }
+        assert result['箱数'].isna().all()
+        generator.apply_us_lcl_packing_totals(3, 0.15)
+        assert generator.shipping_details['TOTAL_PACKED_IN'] == 3
+        assert generator.shipping_details['TOTAL_MEAS'] == 0.15
+        assert generator.shipping_details['TOTAL_QUANTITY'] == 2430
+        assert generator.shipping_details['TOTAL_PRICE'] == 4908.60
+        assert generator.shipping_details['freight'] == 41.34
+        assert result['共重净重KGS'].to_dict() == {
+            (HANGZHOU_SOURCE, False): 19.3, (HANGZHOU_SOURCE, True): 3.02,
+            (NANJING, False): 1.6, (JIAXING, False): 0.4,
+        }
+        assert generator.shipping_details['TOTAL_N.W'] == 24.32
+        assert generator.shipping_details['TOTAL_G.W'] == 25.87
+        assert generator.ezarc_maintenance_update.deductions == ((2, 550, 300), (3, 1840, 1840))
+        assert path.read_bytes() == original  # Data preparation never writes the shared workbook.
+        entries = generator.build_invoicing_register_entries('invoice.xlsx', 'products.xlsx', '', 'ezarc.xlsx', '', '', '')
+        assert entries[0][0].set_index('SKU')['发货数量'].to_dict() == {'100': 300, '200N': 1840, 'missing': 90}
+        assert sorted(entries[0][0]['数量'].dropna()) == [300, 1930]
+        assert entries[1][0].set_index('SKU')['数量'].to_dict() == {'200N': 160, '300N': 40}
+
+        # The default path neither reads maintenance nor retains any preceding US state.
+        with patch('Invoice_Data.plan_ezarc_sources') as plan:
+            packing.loc[packing['SKU'] == '100.0', ['SKU', '发货数量']] = ['100', 300]
+            details.loc[details['SKU'] == '100.0', 'SKU'] = '100'
+            details = details.loc[details['店铺'] == 'EZARC']
+            generator.lcl_situation('invoice.xlsx', 'products.xlsx', 'names.xlsx', 'sites.xlsx')
+        plan.assert_not_called()
+        assert generator.ezarc_maintenance_update is None
+        assert generator.ezarc_source_rows is None
+        assert generator.packing_list_df is None
+        assert set(generator.result_df['境内货源地']) == {HANGZHOU_SOURCE}
+        assert generator.result_df.set_index('是否含金刚石')['发货数量'].to_dict() == {False: 2130, True: 300}
+        assert generator.shipping_details['TOTAL_PACKED_IN'] == 3
+
+
 def test_ezarc_split_uses_rounded_unit_price_in_the_detailed_list():
     generator = CustomsDeclaration()
     generator.company_info_index = 0

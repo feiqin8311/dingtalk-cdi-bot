@@ -127,12 +127,15 @@ def plan_ezarc_sources(path, invoice_number, quantities):
 ALLOCATION_FIELDS = ('总重量（kg）-箱子', '总体积（m³）-箱子', '箱子总毛重（kg）', '运费分摊', '总PCS', '申报总价')
 
 
-def split_ezarc_rows(rows, allocations):
+def split_ezarc_rows(rows, allocations, *, fields=ALLOCATION_FIELDS, split_cartons=True):
+    if split_cartons:
+        fields = (*fields, '箱数')
     result = []
     for row in rows.to_dict('records'):
         allocation = allocations.get(row['SKU'])
         row['外部开票'] = False
-        row['报关箱数'] = row['箱数']
+        if split_cartons:
+            row['报关箱数'] = row['箱数']
         if allocation is None or not allocation.external:
             result.append(row)
             continue
@@ -141,12 +144,13 @@ def split_ezarc_rows(rows, allocations):
         if allocation.hangzhou:
             ratio = allocation.hangzhou / row['发货数量']
             internal = dict(row, 发货数量=allocation.hangzhou)
-            for field in (*ALLOCATION_FIELDS, '箱数'):
+            for field in fields:
                 internal[field] = row[field] * ratio
                 actual[field] = row[field] - internal[field]
-            # Preserve whole cartons on the paperwork without counting a shared carton twice.
-            internal['报关箱数'] = math.floor(internal['箱数'] + 0.5)
-            actual['报关箱数'] = row['箱数'] - internal['报关箱数']
+            if split_cartons:
+                # Preserve whole cartons on the paperwork without counting a shared carton twice.
+                internal['报关箱数'] = math.floor(internal['箱数'] + 0.5)
+                actual['报关箱数'] = row['箱数'] - internal['报关箱数']
             result.append(internal)
         result.append(actual)
     return pd.DataFrame(result)

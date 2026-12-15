@@ -12,6 +12,7 @@ from app.renderers.detailed_list import render_detailed_list
 from app.renderers.elements_sheet import render_elements_sheet
 from app.renderers.packing_list import render_packing_list
 from app.services.ezarc_source_service import write_ezarc_deductions
+from app.services.warehouse_packing_service import parse_manual_packing_totals, read_warehouse_packing_totals
 
 
 class InvoiceFlow:
@@ -24,10 +25,22 @@ class InvoiceFlow:
         if callable(logger):
             logger(label, start_time)
 
+    @staticmethod
+    def _prepare_us_packing(existing_packing_path, manual_totals):
+        if existing_packing_path:
+            if manual_totals is not None:
+                raise ValueError("请只选择上传拼箱 Excel 或手动填写其中一种方式。")
+            return read_warehouse_packing_totals(existing_packing_path)
+        if manual_totals is None:
+            raise ValueError("请上传拼箱 Excel，或手动填写实际箱数和总体积（CBM）。")
+        return parse_manual_packing_totals(*manual_totals)
+
     def generate_all_documents(self, invoice_filepath: str, product_filepath: str,
                                product_name_filepath: str, site_address_filepath: str,
                                elements_filepath: str, output_filepath: str, pictures_path: str,
-                               flag: bool, generate_declaration_file: bool = True) -> None:
+                               flag: bool, generate_declaration_file: bool = True, *, lcl_us: bool = False,
+                               lcl_packing_filepath: str | None = None,
+                               lcl_packing_totals: tuple[int, float] | None = None) -> None:
         generator = self.generator
         generator.lcl_flag = flag
         generator.ezarc_maintenance_update = None
@@ -42,12 +55,21 @@ class InvoiceFlow:
                 f"输出目录: {output_filepath}, 拼箱: {generator.lcl_flag}"
             )
 
+            packing_totals = None
+            if flag and lcl_us:
+                step_started_at = datetime.datetime.now()
+                packing_totals = self._prepare_us_packing(lcl_packing_filepath, lcl_packing_totals)
+                self._log_timed_step(generator, "读取 US 拼箱汇总", step_started_at)
+
             step_started_at = datetime.datetime.now()
             if flag:
                 print("拼箱")
                 generator.lcl_situation(
-                    invoice_filepath, product_filepath, product_name_filepath, site_address_filepath
+                    invoice_filepath, product_filepath, product_name_filepath, site_address_filepath,
+                    lcl_us=lcl_us,
                 )
+                if packing_totals is not None:
+                    generator.apply_us_lcl_packing_totals(*packing_totals)
             else:
                 print("不拼箱")
                 generator.process_invoice(

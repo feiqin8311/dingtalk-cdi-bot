@@ -17,6 +17,7 @@ from num2words import num2words
 from typing import List, Optional
 import os
 import shutil
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
@@ -68,6 +69,7 @@ _PRODUCT_INFO_COLS = [
 ]
 _INVOICE_DETAILS_COLS = ['SKU', '物流中心编码', '运输方式', '物流商单号', '店铺', '物流商']
 _NON_LCL_DECLARATION_KEYS = ['报关中文品名', '是否含金刚石', '境内货源地', '境内货源地显示']
+_US_LCL_DECLARATION_KEYS = ['报关中文品名', '是否含金刚石', '境内货源地']
 _FONT_CACHE = {}
 _ALIGNMENT_CACHE = {}
 _FONT_CLS = Font
@@ -194,6 +196,7 @@ class CustomsDeclaration:
         self.ezarc_maintenance_update = None
         self.ezarc_source_rows = None
         self.packing_list_df = None
+        self.us_lcl_packing_totals = None
         self._excel_cache = ExcelCache()
         self._product_name_cache = {}
         self._declared_price_cache = {}
@@ -819,11 +822,20 @@ class CustomsDeclaration:
         return declared_unit_price_df.copy()
 
     def lcl_situation(self, invoice_filepath: str, product_filepath: str,
-                      product_name_filepath: str, site_address_filepath: str) -> None:
+                      product_name_filepath: str, site_address_filepath: str, *, lcl_us: bool = False) -> None:
         """处理发货单的装箱信息"""
 
         invoice_df, invoice_details_df, product_df = self.get_basic_information(invoice_filepath, site_address_filepath,
                                                                                 product_filepath)
+        self.lcl_flag = True
+        self.ezarc_maintenance_update = None
+        self.ezarc_source_rows = None
+        self.packing_list_df = None
+        self.us_lcl_packing_totals = None
+        if lcl_us:
+            self._prepare_us_lcl_declaration(invoice_df, invoice_details_df, product_df, product_filepath,
+                                             product_name_filepath)
+            return
 
         # 如果同一个发货单号里面，如果有重复的SKU，就重新计算发货数量，发货数量 = 箱数 * 单箱数量，否则就不处理
         invoice_df = self.update_shipment_quantity(invoice_df)
@@ -1117,6 +1129,107 @@ class CustomsDeclaration:
 
         print(self.result_df)
 
+    def apply_us_lcl_packing_totals(self, cartons: int, volume: float) -> None:
+        """Apply whole-shipment totals after the existing freight and weight calculations."""
+        self.us_lcl_packing_totals = (cartons, volume)
+        self.shipping_details['TOTAL_PACKED_IN'] = cartons
+        self.shipping_details['TOTAL_MEAS'] = volume
+
+    @staticmethod
+    def _us_lcl_quantities(invoice_df):
+        quantity = (pd.to_numeric(invoice_df['单箱数量'], errors='coerce')
+                    * pd.to_numeric(invoice_df['箱数'], errors='coerce'))
+        rounded = quantity.round()
+        invalid = ~np.isfinite(quantity) | ~np.isclose(quantity, rounded, rtol=0, atol=1e-7) | (quantity < 0)
+        if invalid.any():
+            skus = '、'.join(invoice_df.loc[invalid, 'SKU'].astype(str).unique())
+            raise ValueError(f'US 拼箱单箱数量 × 箱数须为非负整数，请核对 SKU：{skus}')
+        return rounded.astype('int64')
+
+    def _prepare_us_lcl_declaration(self, invoice_df, invoice_details_df, product_df, product_filepath,
+                                    product_name_filepath):
+        rows = invoice_df[['SKU', '品名']].copy()
+        rows['SKU'] = rows['SKU'].map(sku_key)
+        rows['发货数量'] = self._us_lcl_quantities(invoice_df)
+        rows = rows.loc[rows['发货数量'] > 0].groupby('SKU', as_index=False, sort=False).agg(
+            {'发货数量': 'sum', '品名': 'first'}
+        )
+        if rows.empty:
+            raise ValueError('US 拼箱未找到发货数量大于 0 的 SKU。')
+
+        labels = ['供应商名称', '采购员']
+        products = product_df.reindex(columns=['*SKU', '报关中文品名', '单品毛重(g)', '材质', *labels], fill_value='')
+        prices = self.process_declared_unit_price(product_filepath)[['*SKU', '申报单价']].copy()
+        for table in (products, prices):
+            table['*SKU'] = table['*SKU'].map(sku_key)
+            if table.loc[table['*SKU'].isin(rows['SKU']), '*SKU'].duplicated().any():
+                raise ValueError('产品或申报单价资料存在重复 SKU，无法按 SKU 分摊报关数量')
+        rows = rows.merge(products, left_on='SKU', right_on='*SKU', how='left')
+        self.check_data(rows, 'check_sku')
+        rows = rows.drop(columns='*SKU').merge(prices, left_on='SKU', right_on='*SKU', how='left').drop(columns='*SKU')
+        self.check_data(rows, 'check_price')
+        rows = apply_lumiya_source_columns(rows, self.company_info_index, self.shipping_details['domestic_source_of_goods'])
+        rows['是否含金刚石'] = rows['材质'].str.contains('金刚石', na=False)
+
+        if self.shipping_details.get('brand') == 'EZARC':
+            allocations, self.ezarc_maintenance_update = plan_ezarc_sources(
+                self.ezarc_maintenance_path, self.shipping_details['invoice_number'],
+                rows.set_index('SKU')['发货数量'].to_dict(),
+            )
+            if any(item.external for item in allocations.values()):
+                rows = split_ezarc_rows(rows, allocations, fields=(), split_cartons=False)
+                self.ezarc_source_rows = rows
+
+        weight = pd.to_numeric(rows['单品毛重(g)'], errors='coerce')
+        invalid = ~np.isfinite(weight) | (weight <= 0)
+        if invalid.any():
+            skus = '、'.join(rows.loc[invalid, 'SKU'].unique())
+            raise ValueError(f'US 拼箱单品毛重缺失或无效，请核对 SKU：{skus}')
+
+        def round_two(value):
+            return value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+        kg = weight.map(lambda gram: Decimal(str(gram)) / 1000)
+        unit_freight = kg * Decimal('1.7')
+        unit_price = rows['申报单价'].map(lambda price: Decimal(str(price)))
+        qty = rows['发货数量']
+        allocated_freight = unit_freight * qty
+        rows['总PCS'] = rows['品名'].map(self.determine_pc_count) * qty
+        # 申报组先汇总未取整的货值和运费，除以组内数量后才取两位单价。
+        rows['含运费总价'] = unit_price * qty + allocated_freight
+        rows['共重净重KGS'] = (kg * qty).map(round_two)
+        self.shipping_details['freight'] = float(allocated_freight.map(round_two).sum())
+
+        result = rows.groupby(_US_LCL_DECLARATION_KEYS, as_index=False, dropna=False).agg({
+            'SKU': 'first', '境内货源地显示': 'first',
+            **dict.fromkeys(labels, 'first'),
+            **dict.fromkeys(['发货数量', '总PCS', '含运费总价', '共重净重KGS'], 'sum'),
+        })
+        result['申报单价'] = (result['含运费总价'] / result['发货数量']).map(round_two)
+        result['总价'] = result['申报单价'] * result['发货数量']
+        result['箱子总毛重（kg）'] = (result['共重净重KGS'] / Decimal('0.94')).map(round_two)
+        self.shipping_details.update({
+            'TOTAL_QUANTITY': result['发货数量'].sum(), 'TOTAL_PACKED_IN': 0, 'TOTAL_MEAS': 0,
+            'TOTAL_PRICE': float(result['总价'].sum()), 'TOTAL_G.W': float(result['箱子总毛重（kg）'].sum()),
+            'TOTAL_N.W': float(result['共重净重KGS'].sum()),
+        })
+        for col in ('申报单价', '总价', '箱子总毛重（kg）', '共重净重KGS'):
+            result[col] = result[col].astype(float)
+        # Carton count and CBM belong to the shipment, not individual declaration rows.
+        result['包装种类'] = '纸箱'
+        for col in ('箱数', '体积', '每件毛重KGS', '每件净重KGS', '箱子长度（cm）', '箱子宽度（cm）', '箱子高度（cm）'):
+            result[col] = None
+        names = self._get_product_name_df(product_name_filepath)
+        result = result.merge(names, left_on='报关中文品名', right_on='报关品名', how='left')
+        self.packing_list_df = result[[
+            'SKU', '报关中文品名', '英文品名', 'HS CODE', '发货数量', '单位', '箱数', '包装种类', '申报单价', '总价',
+            '每件毛重KGS', '箱子总毛重（kg）', '每件净重KGS', '共重净重KGS', '箱子长度（cm）', '箱子宽度（cm）',
+            '箱子高度（cm）', '体积', '总PCS', '是否含金刚石', '境内货源地', '境内货源地显示', *labels,
+        ]]
+        update_dominant_source_display(self.shipping_details, self.packing_list_df)
+        shops = invoice_details_df[['SKU', '店铺']].assign(SKU=invoice_details_df['SKU'].map(sku_key)).drop_duplicates('SKU')
+        self.result_df = self.packing_list_df.merge(shops, on='SKU', how='left')
+
 
 
     def process_invoice(self, invoice_filepath: str, product_filepath: str,
@@ -1129,6 +1242,7 @@ class CustomsDeclaration:
         self.ezarc_maintenance_update = None
         self.ezarc_source_rows = None
         self.packing_list_df = None
+        self.us_lcl_packing_totals = None
         use_maintenance = self.shipping_details.get('brand') == 'EZARC'
         if use_maintenance:
             invoice_df['SKU'] = invoice_df['SKU'].map(sku_key)
@@ -1392,6 +1506,11 @@ class CustomsDeclaration:
         detailed_list_df.drop(columns=[col for col in drop_cols if col in detailed_list_df.columns], inplace=True)
 
         detailed_list__data = detailed_list_df.values.tolist()
+        packing_totals = self.us_lcl_packing_totals
+        if packing_totals is not None and detailed_list__data:
+            for row in detailed_list__data:
+                row[6] = row[17] = None
+            detailed_list__data[0][6], detailed_list__data[0][17] = packing_totals
         excel_data.extend(detailed_list__data)
 
         # 增加合计行
@@ -1518,6 +1637,8 @@ class CustomsDeclaration:
             f"M{max_row}:N{max_row}",  # 净重 KGS合计
             f"O{max_row}:R{max_row}"  # 体积合计
         ]
+        if packing_totals is not None and len(detailed_list__data) > 1:
+            merge_ranges.extend([f'G15:G{max_row - 1}', f'R15:R{max_row - 1}'])
         self.seeting_excel_format(ws, merge_ranges, "merge_cells")
 
         # 添加图片
@@ -1581,6 +1702,10 @@ class CustomsDeclaration:
                 [self.shipping_details['mark'], temp_data[0], temp_data[2], temp_data[4],
                  'SETS' if temp_data[5] == '套' else 'PCS', temp_data[6], 'CTNS',
                  temp_data[11], temp_data[13], temp_data[14], temp_data[15], temp_data[16], temp_data[17]])
+        if self.us_lcl_packing_totals is not None and insert_data:
+            for row in insert_data:
+                row[5] = row[12] = None
+            insert_data[0][5], insert_data[0][12] = self.us_lcl_packing_totals
         # 数据行的长度
         data_row = len(insert_data)
 
@@ -1910,6 +2035,8 @@ class CustomsDeclaration:
                  'CTNS', temp_data[17], 'USD',
                  temp_data[8],
                  'USD', temp_data[9]])
+        if self.us_lcl_packing_totals is not None and insert_data:
+            insert_data[0][5], insert_data[0][7] = self.us_lcl_packing_totals
         # 数据行的长度
         data_row = len(insert_data)
 
@@ -2540,7 +2667,9 @@ class CustomsDeclaration:
     def generate_all_documents(self, invoice_filepath: str, product_filepath: str,
                                product_name_filepath: str, site_address_filepath: str,
                                elements_filepath: str, output_filepath: str, pictures_path: str,
-                               flag: bool, generate_declaration_file: bool = True) -> None:
+                               flag: bool, generate_declaration_file: bool = True, *, lcl_us: bool = False,
+                               lcl_packing_filepath: str | None = None,
+                               lcl_packing_totals: tuple[int, float] | None = None) -> None:
         """生成所有文档"""
         return self.flow.generate_all_documents(
             invoice_filepath,
@@ -2552,6 +2681,9 @@ class CustomsDeclaration:
             pictures_path,
             flag,
             generate_declaration_file,
+            lcl_us=lcl_us,
+            lcl_packing_filepath=lcl_packing_filepath,
+            lcl_packing_totals=lcl_packing_totals,
         )
 
     def check_invoice_number(self, register_filepath: str, invoice_number: str, sheet_name: str,
@@ -2877,7 +3009,7 @@ class CustomsDeclaration:
         invoice = self.shipping_details['invoice_number']
         currency = self.shipping_details.get('currency', 'USD')
         common = ['报关渠道', '合同号', '出口日期', '预录单编号', '报关方式']
-        keys = _NON_LCL_DECLARATION_KEYS
+        keys = _US_LCL_DECLARATION_KEYS if self.lcl_flag else _NON_LCL_DECLARATION_KEYS
         summaries = self.result_df.drop_duplicates(keys).set_index(keys)
         entries = []
 
@@ -2923,7 +3055,7 @@ class CustomsDeclaration:
             easycan_register_filepath: str, sutong_register_filepath: str, liulang_register_filepath: str,
             jiangsheng_register_filepath: str) -> list[tuple[pd.DataFrame, str, str, str, int]]:
         """构建报关开票登记写入项，按规则分流内外部开票。"""
-        if self.ezarc_source_rows is not None and not self.lcl_flag:
+        if self.ezarc_source_rows is not None:
             return self._build_ezarc_register_entries(easycan_register_filepath)
         register_df, register_filepath, sheet_name, brand, original_rows = self.build_invoicing_register_df(
             invoice_filepath, product_filepath, lumiya_register_filepath, easycan_register_filepath,

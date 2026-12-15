@@ -1293,6 +1293,24 @@ class InvoiceLumiyaCompanyInfoTests(unittest.TestCase):
         expected_range = f"G{max_row}:H{max_row}"
         merged_ranges_str = [str(r) for r in ws.merged_cells.ranges]
         self.assertIn(expected_range, merged_ranges_str)
+        self.assertEqual((ws['G15'].value, ws['R15'].value), (18, 0.34))
+
+        generator.result_df = pd.concat([generator.result_df] * 2, ignore_index=True)
+        generator.apply_us_lcl_packing_totals(117, 4.36)
+        with patch.object(generator, "add_images"):
+            generator.add_detailed_list_sheet("dummy.xlsx", "dummy_img_dir", wb=wb)
+            generator.add_packing_list_sheet("dummy.xlsx", "dummy_img_dir", wb=wb)
+
+        detail = wb['明细单']
+        self.assertTrue({'G15:G16', 'R15:R16'}.issubset({str(m) for m in detail.merged_cells.ranges}))
+        self.assertEqual([detail[cell].value for cell in ('G15', 'R15', 'G17', 'O17')], [117, 4.36, 117, 4.36])
+        self.assertEqual([detail[cell].value for cell in ('K15', 'L15', 'N15', 'O15')], [14.31, 257.60, 239.60, 27])
+        self.assertEqual(generator.result_df['箱数'].tolist(), [18, 18])
+        packing = wb['装箱单']
+        self.assertEqual([packing[cell].value for cell in ('F9', 'M9', 'F10', 'M10')], [117, 4.36, None, None])
+        footer = {row[2]: row[3] for row in packing.values if row[2] in {'TOTAL PACKED IN:', 'TOTAL MEAS.:'}}
+        self.assertEqual(footer, {'TOTAL PACKED IN:': 117, 'TOTAL MEAS.:': 4.36})
+        wb.close()
 
 
 if __name__ == "__main__":
