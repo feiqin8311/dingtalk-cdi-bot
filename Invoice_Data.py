@@ -2599,18 +2599,18 @@ class CustomsDeclaration:
             invoice_filepath,
             sheet_name=self.invoice_detail_sheet_name,
         )
-        warehouse_column = '发货仓库（单据）'
-        if warehouse_column not in invoice_details_df.columns:
-            raise ValueError(f"登记出运明细失败：发货单详情缺少“{warehouse_column}”列")
+        detail_warehouse_column = '发货仓库（单据明细）'
+        if detail_warehouse_column not in invoice_details_df.columns:
+            raise ValueError(f"登记出运明细失败：发货单详情缺少“{detail_warehouse_column}”列")
 
+        # 明细仓库逐行取值，空白不能沿用上一条明细的仓库。
+        warehouse_source = invoice_details_df[detail_warehouse_column].fillna("").astype(str).str.strip()
         invoice_details_df['SKU'] = invoice_details_df['SKU'].astype(str)
         invoice_details_df['店铺'] = invoice_details_df['店铺'].str.split('[ -]').str[0].str.upper()
         # invoice_details_df.loc[invoice_details_df['店铺'] == "SIXPRAY", '店铺'] = "TOLESA"
         invoice_details_df = invoice_details_df[
-            ['SKU', '运输方式', '物流商单号', '店铺', '物流中心编码', '发货单号', warehouse_column, '物流商']]
-        invoice_details_df = invoice_details_df.ffill()
-        warehouse_source = invoice_details_df[warehouse_column].fillna("").astype(str).str.strip()
-        invoice_details_df[warehouse_column] = np.where(
+            ['SKU', '运输方式', '物流商单号', '店铺', '物流中心编码', '发货单号', '物流商']].ffill()
+        invoice_details_df['发货仓库（单据）'] = np.where(
             warehouse_source.eq("杭州虚拟仓"), "工厂直发", "仓库发货"
         )
 
