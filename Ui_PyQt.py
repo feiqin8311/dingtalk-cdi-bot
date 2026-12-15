@@ -19,6 +19,7 @@ from PyQt6.QtGui import QFont, QIcon
 import Invoice_Data as invoice_data
 import Stock_Preparation as stock_preparation
 from app.services.ezarc_source_service import ezarc_maintenance_path
+from app.services.warehouse_packing_service import parse_manual_packing_totals
 
 
 EZARC_MAINTENANCE_LABEL = "海联 Excel"
@@ -51,8 +52,11 @@ class ProcessingThread(QThread):
 
     def __init__(self, input_paths, output_path, pictures_path, is_consolidation, is_register,
                  is_declaration, use_stock, register_shipping=True, register_customs=True, test_mode=False,
-                 *, maintenance_path=None):
+                 *, maintenance_path=None, lcl_us=False, lcl_packing_filepath=None, lcl_packing_totals=None):
         super().__init__()
+        self.lcl_us = lcl_us and is_consolidation and not use_stock
+        self.lcl_packing_filepath = lcl_packing_filepath if self.lcl_us else None
+        self.lcl_packing_totals = lcl_packing_totals if self.lcl_us else None
         self.input_paths = list(input_paths)
         self.output_path = output_path
         self.pictures_path = pictures_path
@@ -141,7 +145,10 @@ class ProcessingThread(QThread):
                     self.input_paths[4],  # 全站点地址
                     self.input_paths[5],  # 要素表
                     self.output_path,
-                    self.pictures_path, self.is_consolidation, self.is_declaration
+                    self.pictures_path, self.is_consolidation, self.is_declaration,
+                    lcl_us=self.lcl_us,
+                    lcl_packing_filepath=self.lcl_packing_filepath,
+                    lcl_packing_totals=self.lcl_packing_totals,
                 )
 
                 # 登记所有文档（可选）
@@ -396,6 +403,77 @@ class QTInterface(QMainWindow):
         options_layout.addWidget(self.test_mode_checkbox)
         form_layout.addLayout(options_layout)
 
+        self.lcl_type_row = QWidget()
+        lcl_type_layout = QHBoxLayout(self.lcl_type_row)
+        lcl_type_layout.setContentsMargins(0, 0, 0, 0)
+        lcl_type_layout.setSpacing(10)
+        type_label = QLabel("发货单拼箱类型：")
+        type_label.setMinimumWidth(100)
+        lcl_type_layout.addWidget(type_label)
+        self.lcl_other_radio = QRadioButton("其他")
+        self.lcl_us_radio = QRadioButton("US")
+        lcl_type_group = QButtonGroup(self)
+        for option in (self.lcl_other_radio, self.lcl_us_radio):
+            lcl_type_group.addButton(option)
+            lcl_type_layout.addWidget(option)
+        self.lcl_other_radio.setChecked(True)
+        lcl_type_layout.addStretch()
+        form_layout.addWidget(self.lcl_type_row)
+
+        self.lcl_packing_source_row = QWidget()
+        source_layout = QHBoxLayout(self.lcl_packing_source_row)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.setSpacing(10)
+        source_label = QLabel("拼箱数据来源：")
+        source_label.setMinimumWidth(100)
+        source_layout.addWidget(source_label)
+        self.lcl_packing_excel_radio = QRadioButton("上传 Excel")
+        self.lcl_packing_manual_radio = QRadioButton("手动填写")
+        lcl_packing_source_group = QButtonGroup(self)
+        for option in (self.lcl_packing_excel_radio, self.lcl_packing_manual_radio):
+            lcl_packing_source_group.addButton(option)
+            source_layout.addWidget(option)
+        self.lcl_packing_excel_radio.setChecked(True)
+        source_layout.addStretch()
+        form_layout.addWidget(self.lcl_packing_source_row)
+
+        self.lcl_packing_row = QWidget()
+        lcl_packing_layout = QHBoxLayout(self.lcl_packing_row)
+        lcl_packing_layout.setContentsMargins(0, 0, 0, 0)
+        packing_label = QLabel("拼箱 Excel：")
+        packing_label.setFixedWidth(100)
+        self.lcl_packing_edit = QLineEdit()
+        self.lcl_packing_edit.setPlaceholderText("选择已有拼箱 Excel")
+        packing_label.setBuddy(self.lcl_packing_edit)
+        packing_browse = ModernButton("浏览")
+        packing_browse.setSecondary()
+        packing_browse.setFixedWidth(80)
+        packing_browse.clicked.connect(self.browse_lcl_packing_file)
+        for widget in (packing_label, self.lcl_packing_edit, packing_browse):
+            lcl_packing_layout.addWidget(widget)
+        form_layout.addWidget(self.lcl_packing_row)
+
+        self.lcl_packing_manual_row = QWidget()
+        manual_layout = QHBoxLayout(self.lcl_packing_manual_row)
+        manual_layout.setContentsMargins(0, 0, 0, 0)
+        cartons_label = QLabel("实际箱数：")
+        cartons_label.setFixedWidth(100)
+        self.lcl_cartons_edit = QLineEdit()
+        cartons_label.setBuddy(self.lcl_cartons_edit)
+        volume_label = QLabel("总体积（CBM）：")
+        self.lcl_volume_edit = QLineEdit()
+        volume_label.setBuddy(self.lcl_volume_edit)
+        for widget in (cartons_label, self.lcl_cartons_edit, volume_label, self.lcl_volume_edit):
+            manual_layout.addWidget(widget)
+        form_layout.addWidget(self.lcl_packing_manual_row)
+
+        self.lcl_us_radio.toggled.connect(self.refresh_lcl_type_visibility)
+        self.lcl_packing_manual_radio.toggled.connect(self.refresh_lcl_type_visibility)
+        self.consolidation_radio.toggled.connect(self.refresh_lcl_type_visibility)
+        for widget in self.file_paths:
+            widget.layout().itemAt(1).widget().textChanged.connect(self.refresh_lcl_type_visibility)
+        self.refresh_lcl_type_visibility()
+
         self.register_types_row = QWidget()
         register_layout = QHBoxLayout(self.register_types_row)
         register_layout.setContentsMargins(0, 0, 0, 0)
@@ -425,6 +503,24 @@ class QTInterface(QMainWindow):
         self.setStatusBar(self.status_bar)
         self.status_bar.showMessage("就绪")
         self.test_mode_checkbox.toggled.connect(self.on_test_mode_toggled)
+
+    def refresh_lcl_type_visibility(self):
+        delivery_edit, stock_edit = (widget.layout().itemAt(1).widget() for widget in self.file_paths[:2])
+        delivery_lcl = (
+            self.consolidation_radio.isChecked() and bool(delivery_edit.text().strip())
+            and not stock_edit.text().strip()
+        )
+        self.lcl_type_row.setVisible(delivery_lcl)
+        us_lcl = delivery_lcl and self.lcl_us_radio.isChecked()
+        manual = self.lcl_packing_manual_radio.isChecked()
+        self.lcl_packing_source_row.setVisible(us_lcl)
+        self.lcl_packing_row.setVisible(us_lcl and not manual)
+        self.lcl_packing_manual_row.setVisible(us_lcl and manual)
+
+    def browse_lcl_packing_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择拼箱 Excel", "", "Excel 文件 (*.xlsx)")
+        if path:
+            self.lcl_packing_edit.setText(path)
 
     @staticmethod
     def section_heading(text):
@@ -772,6 +868,23 @@ class QTInterface(QMainWindow):
 
         # 获取选项
         is_consolidation = self.consolidation_radio.isChecked()
+        lcl_us = is_consolidation and use_delivery and self.lcl_us_radio.isChecked()
+        lcl_packing_filepath = None
+        lcl_packing_totals = None
+        if lcl_us:
+            if self.lcl_packing_manual_radio.isChecked():
+                try:
+                    lcl_packing_totals = parse_manual_packing_totals(
+                        self.lcl_cartons_edit.text(), self.lcl_volume_edit.text(),
+                    )
+                except ValueError as exc:
+                    QMessageBox.critical(self, "US 拼箱数据", str(exc))
+                    return
+            else:
+                lcl_packing_filepath = self.lcl_packing_edit.text().strip()
+                if not lcl_packing_filepath:
+                    QMessageBox.critical(self, "US 拼箱数据", "请选择拼箱 Excel，或切换为手动填写。")
+                    return
 
         # 禁用处理按钮，防止重复点击
         self.process_btn.setEnabled(False)
@@ -783,6 +896,9 @@ class QTInterface(QMainWindow):
             input_paths, output_path, self.pictures_path, is_consolidation, is_register, is_declaration, use_stock,
             register_shipping=register_shipping, register_customs=register_customs, test_mode=is_test_mode,
             maintenance_path=self.ezarc_path_edit.text().strip(),
+            lcl_us=lcl_us,
+            lcl_packing_filepath=lcl_packing_filepath,
+            lcl_packing_totals=lcl_packing_totals,
         )
         self.processing_thread.progress.connect(self.status_bar.showMessage)
         self.processing_thread.staging_active.connect(self.set_customs_stop_available)

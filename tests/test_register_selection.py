@@ -74,7 +74,9 @@ class RegisterSelectionTests(unittest.TestCase):
                     self.assertEqual(len(thread.call_args.args[0]), 12)
                     self.assertEqual(thread.call_args.kwargs, {
                         "register_shipping": shipping, "register_customs": customs, "test_mode": False,
-                        "maintenance_path": maintenance_path,
+                        "maintenance_path": maintenance_path, "lcl_us": False,
+                        "lcl_packing_filepath": None,
+                        "lcl_packing_totals": None,
                     })
                     thread.return_value.start.assert_called_once()
                 finally:

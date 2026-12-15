@@ -46,6 +46,92 @@ class TestUIOption(unittest.TestCase):
         self.assertTrue(do_not_consolidate.isChecked())
         self.assertFalse(consolidate.isChecked())
 
+    def test_lcl_type_defaults_to_other_and_only_shows_for_delivery_lcl(self):
+        delivery, stock = (row.layout().itemAt(1).widget() for row in self.window.file_paths[:2])
+        other, us = self.window.lcl_other_radio, self.window.lcl_us_radio
+        excel, manual = self.window.lcl_packing_excel_radio, self.window.lcl_packing_manual_radio
+        self.assertTrue(other.isChecked())
+        self.assertFalse(us.isChecked())
+        delivery.setText('invoice.xlsx')
+        self.assertFalse(other.isVisible())
+        self.assertFalse(us.isVisible())
+        self.window.consolidation_radio.click()
+        self.assertTrue(other.isVisible())
+        self.assertTrue(us.isVisible())
+        self.assertFalse(excel.isVisible())
+        self.assertFalse(self.window.lcl_packing_edit.isVisible())
+        us.click()
+        self.assertTrue(us.isChecked())
+        self.assertFalse(other.isChecked())
+        self.assertTrue(self.window.consolidation_radio.isChecked())
+        self.assertTrue(excel.isVisible())
+        self.assertTrue(manual.isVisible())
+        self.assertTrue(excel.isChecked())
+        self.assertFalse(manual.isChecked())
+        self.assertTrue(self.window.lcl_packing_edit.isVisible())
+        self.assertFalse(self.window.lcl_cartons_edit.isVisible())
+        with patch('Ui_PyQt.QFileDialog.getOpenFileName', return_value=('packing.xlsx', '')):
+            self.window.browse_lcl_packing_file()
+        self.assertEqual(self.window.lcl_packing_edit.text(), 'packing.xlsx')
+        manual.click()
+        self.assertTrue(manual.isChecked())
+        self.assertFalse(excel.isChecked())
+        self.assertTrue(us.isChecked())
+        self.assertFalse(self.window.lcl_packing_edit.isVisible())
+        self.assertTrue(self.window.lcl_cartons_edit.isVisible())
+        self.assertTrue(self.window.lcl_volume_edit.isVisible())
+        delivery.clear()
+        stock.setText('stock.xlsx')
+        self.assertFalse(us.isVisible())
+        self.assertFalse(manual.isVisible())
+        self.assertFalse(self.window.lcl_packing_edit.isVisible())
+        self.assertFalse(self.window.lcl_packing_manual_row.isVisible())
+
+    def _set_up_us_lcl_inputs(self):
+        self.window.register_checkbox.setChecked(False)
+        for index in (0, 2, 3, 4, 5):
+            self.window.file_paths[index].layout().itemAt(1).widget().setText(f'file{index}.xlsx')
+        self.window.output_path_widget.layout().itemAt(1).widget().setText('output')
+        self.window.consolidation_radio.setChecked(True)
+        self.window.lcl_us_radio.click()
+
+    def test_us_lcl_excel_option_passes_selected_workbook(self):
+        self._set_up_us_lcl_inputs()
+        self.window.lcl_packing_manual_radio.click()
+        self.window.lcl_packing_excel_radio.click()
+        self.window.lcl_packing_edit.setText('packing.xlsx')
+        with patch('Ui_PyQt.ProcessingThread') as thread:
+            self.window.process_data()
+        self.assertTrue(thread.call_args.kwargs['lcl_us'])
+        self.assertEqual(thread.call_args.kwargs['lcl_packing_filepath'], 'packing.xlsx')
+        self.assertIsNone(thread.call_args.kwargs['lcl_packing_totals'])
+        thread.return_value.start.assert_called_once()
+
+    def test_us_lcl_manual_inputs_ignore_an_old_excel_selection(self):
+        self._set_up_us_lcl_inputs()
+        self.window.lcl_packing_edit.setText('old-packing.xlsx')
+        self.window.lcl_packing_manual_radio.click()
+        self.window.lcl_cartons_edit.setText('117')
+        self.window.lcl_volume_edit.setText('4.36')
+        with patch('Ui_PyQt.ProcessingThread') as thread:
+            self.window.process_data()
+        self.assertTrue(thread.call_args.kwargs['lcl_us'])
+        self.assertIsNone(thread.call_args.kwargs['lcl_packing_filepath'])
+        self.assertEqual(thread.call_args.kwargs['lcl_packing_totals'], (117, 4.36))
+        thread.return_value.start.assert_called_once()
+
+    def test_us_lcl_does_not_start_without_valid_packing_inputs(self):
+        self._set_up_us_lcl_inputs()
+        with patch('Ui_PyQt.QMessageBox.critical') as error, patch('Ui_PyQt.ProcessingThread') as thread:
+            self.window.process_data()
+            self.assertIn('请选择拼箱 Excel', error.call_args.args[2])
+            self.window.lcl_packing_manual_radio.click()
+            self.window.lcl_cartons_edit.setText('117')
+            self.window.process_data()
+            self.assertIn('总体积', error.call_args.args[2])
+            thread.assert_not_called()
+            self.assertTrue(self.window.process_btn.isEnabled())
+
     def test_switching_test_mode_updates_paths_and_warning(self):
         edits = [row.layout().itemAt(1).widget() for row in self.window.register_paths]
         edits[0].setText("custom-production-register.xlsx")
