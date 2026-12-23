@@ -168,32 +168,25 @@ class RegisterSelectionTests(unittest.TestCase):
                 self.assertIn("测试登记文件必须是以下目录内", results[0][1])
                 self.assertIn(path, results[0][1])
 
-    def test_worker_passes_maintenance_path_only_to_invoice_flow(self):
-        for test_mode, custom_path in ((False, "hailian.xlsx"), (True, "test-copy.xlsx"), (True, "")):
-            with self.subTest(test_mode=test_mode, custom_path=custom_path):
-                thread = ProcessingThread(
-                    ["invoice.xlsx"] + [""] * 11, "out", "pictures", False, False, False, False,
-                    test_mode=test_mode, maintenance_path=custom_path,
-                )
-                with patch("Ui_PyQt.invoice_data.CustomsDeclaration") as invoice, patch(
-                    "Ui_PyQt.os.path.exists", side_effect=lambda path: path == "invoice.xlsx",
-                ):
-                    thread.run()
-                expected = ezarc_maintenance_path(True) if test_mode else custom_path
-                invoice.assert_called_once_with(maintenance_path=expected)
-                invoice.return_value.flow.generate_all_documents.assert_called_once()
-                invoice.return_value.flow.register_all_documents.assert_not_called()
-
-        stock_thread = ProcessingThread(
-            ["", "stock.xlsx"] + [""] * 10, "out", "pictures", False, False, False, True,
-            maintenance_path="unused.xlsx",
-        )
-        with patch("Ui_PyQt.stock_preparation.CustomsDeclaration") as stock, patch(
-            "Ui_PyQt.os.path.exists", side_effect=lambda path: path == "stock.xlsx",
-        ):
-            stock_thread.run()
-        stock.assert_called_once_with()
-        stock.return_value.flow.generate_all_documents.assert_called_once()
+    def test_worker_passes_maintenance_path_to_both_flows(self):
+        for use_stock in (False, True):
+            for test_mode, custom_path in ((False, "hailian.xlsx"), (True, "test-copy.xlsx"), (True, "")):
+                with self.subTest(use_stock=use_stock, test_mode=test_mode, custom_path=custom_path):
+                    paths = [""] * 12
+                    paths[int(use_stock)] = "input.xlsx"
+                    thread = ProcessingThread(
+                        paths, "out", "pictures", False, False, False, use_stock,
+                        test_mode=test_mode, maintenance_path=custom_path,
+                    )
+                    module = "stock_preparation" if use_stock else "invoice_data"
+                    with patch(f"Ui_PyQt.{module}.CustomsDeclaration") as constructor, patch(
+                        "Ui_PyQt.os.path.exists", side_effect=lambda path: path == "input.xlsx",
+                    ):
+                        thread.run()
+                    expected = ezarc_maintenance_path(True) if test_mode else custom_path
+                    constructor.assert_called_once_with(maintenance_path=expected)
+                    constructor.return_value.flow.generate_all_documents.assert_called_once()
+                    constructor.return_value.flow.register_all_documents.assert_not_called()
 
     def test_registration_still_requires_the_actual_customs_workbook(self):
         for cls in (InvoiceDeclaration, StockDeclaration):
@@ -215,7 +208,7 @@ class RegisterSelectionTests(unittest.TestCase):
         for cls in (InvoiceDeclaration, StockDeclaration):
             for shipping, customs in ((True, False), (False, True), (True, True), (False, False)):
                 with self.subTest(cls=cls.__name__, shipping=shipping, customs=customs):
-                    generator = cls.__new__(cls)
+                    generator = cls()
                     generator.shipping_details = {"invoice_number": "INV"}
                     generator.result_df = object()
                     entry = ([1], "customs", "sheet", "brand")

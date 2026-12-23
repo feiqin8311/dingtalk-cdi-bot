@@ -19,11 +19,14 @@ from typing import List, Optional
 import os
 import shutil
 from bisect import bisect_left, bisect_right
+from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from openpyxl.drawing.image import Image
 import win32com.client as win32
 from openpyxl.utils.dataframe import dataframe_to_rows
 from openpyxl import load_workbook
-from app.core.excel_io import ExcelCache
+from app.core.excel_io import ExcelCache, workbook_write_lock
 from app.core.models import select_register_filepath as core_select_register_filepath
 from app.core.logging import get_log_dir, log_message as core_log_message
 from app.core.metrics import append_call_record as core_append_call_record
@@ -32,6 +35,7 @@ from app.core.page_setup import set_excel_page_view as core_set_excel_page_view
 from app.core.text_layout import calculate_wrapped_text_height
 from app.services.declared_price_service import select_declared_price_columns
 from app.services.elements_service import find_data_group as shared_find_data_group
+from app.services.ezarc_source_service import ezarc_maintenance_path, plan_ezarc_sources, sku_key, split_ezarc_rows
 from app.services.freight_service import calculate_shipping_costs as shared_calculate_shipping_costs
 from app.services.lumiya_source_service import apply_lumiya_source_columns
 from app.services.lumiya_source_service import attach_lumiya_register_source
@@ -40,6 +44,7 @@ from app.services.lumiya_source_service import build_lumiya_internal_declaration
 from app.services.lumiya_source_service import split_lumiya_register_entries
 from app.services.lumiya_source_service import update_dominant_source_display
 from app.services.register_service import check_invoice_number_in_sheet as shared_check_invoice_number_in_sheet
+from app.services.register_service import expand_ezarc_internal_skus
 from app.services.register_service import find_last_data_row_ws as shared_find_last_data_row_ws
 from app.renderers.common import ensure_default_sheet_removed, finalize_workbook_page_setup
 from app.renderers.detailed_list import render_detailed_list
@@ -63,6 +68,7 @@ _PRODUCT_INFO_COLS = [
 _INVOICE_DETAILS_COLS = ['SKU', '物流中心编码', '运输方式', '物流商单号', '店铺', '物流商']
 _STOCK_DETAILS_COLS = ['备货单号', '发货仓库（产品）', '收货仓库', 'sku', '店铺']
 _STOCK_TRACKING_COLS = ['备货单号', '物流商', '物流渠道', '查询单号']
+_STOCK_DECLARATION_KEYS = ['报关中文品名', '是否含金刚石', '品牌', '境内货源地', '境内货源地显示']
 _STOCK_PACKING_COLS = [
     '备货单号', '总箱数', '总重量(kg)', '总体积（m³)', '国家', 'FNSKU', '品名', 'SKU', '第三方仓产品名',
     '备货数量', '单箱数量', '箱数', '箱子毛重（kg）', '箱子长度（cm）', '箱子宽度（cm）', '箱子高度（cm）',
@@ -202,10 +208,14 @@ def _alignment(*args, **kwargs):
 class CustomsDeclaration:
     """生成报关资料"""
 
-    def __init__(self):
+    def __init__(self, *, maintenance_path=None):
         """存储数据"""
         self.shipping_details = {}
         self.result_df = None
+        self.packing_list_df = None
+        self.ezarc_maintenance_path = maintenance_path if maintenance_path is not None else ezarc_maintenance_path()
+        self.ezarc_maintenance_update = None
+        self._ezarc_register_data = None
         self._excel_cache = ExcelCache()
         self._product_name_cache = {}
         self._declared_price_cache = {}
@@ -443,14 +453,103 @@ class CustomsDeclaration:
         duration = (datetime.datetime.now() - start_time).total_seconds()
         self.log_message(f"{label}耗时: {duration:.3f}s")
 
+    @staticmethod
+    def _normalize_stock_shop(brands):
+        shops = brands.astype(str).str.upper()
+        known_shops = ['EZARC', 'TOLESA', 'LIBRATON']
+        return np.select([shops.str.contains(shop, na=False) for shop in known_shops], known_shops, default=shops)
+
+    def _apply_ezarc_sources(self, items, summaries, stock_rows):
+        self.ezarc_maintenance_update = None
+        self.packing_list_df = None
+        self._ezarc_register_data = None
+        if self.company_info_index != 0:
+            return summaries
+
+        items = items.copy()
+        items['外部开票'] = False
+        ezarc = self._normalize_stock_shop(items['品牌']) == 'EZARC'
+        if ezarc.any():
+            shipped = items.loc[ezarc].copy()
+            skus = shipped['SKU'].map(sku_key)
+            original_counts = stock_rows['SKU'].map(sku_key).value_counts()
+            counts = skus.value_counts()
+            if not counts.eq(original_counts.reindex(counts.index)).all():
+                raise ValueError('产品或申报单价资料存在重复 SKU，无法按 SKU 分摊备货数量')
+            qty = shipped['备货数量']
+            if qty.isna().any() or qty.lt(0).any() or qty.mod(1).ne(0).any():
+                raise ValueError('易达备货数量须为非负整数')
+            quantities = qty.groupby(skus).sum().to_dict()
+            allocations, self.ezarc_maintenance_update = plan_ezarc_sources(
+                self.ezarc_maintenance_path, self.shipping_details['invoice_number'], quantities,
+            )
+            if any(allocation.external for allocation in allocations.values()):
+                self.packing_list_df = summaries
+                shipped = split_ezarc_rows(
+                    shipped, allocations, fields=('总PCS', '申报总价_未含运费'),
+                    split_cartons=False, quantity_column='备货数量',
+                )
+                items = pd.concat([items.loc[~ezarc], shipped], ignore_index=True)
+                summaries = self._split_ezarc_declaration(summaries, items)
+
+        keys = _STOCK_DECLARATION_KEYS
+        self._ezarc_register_data = (
+            items[['SKU', '备货数量', *keys, '外部开票', '供应商名称', '采购员']].copy(),
+            summaries[[*keys, '英文品名', 'HS CODE', '单位', '申报单价', '备货数量', '总价']]
+            .drop_duplicates(keys).set_index(keys),
+        )
+        return summaries
+
+    @staticmethod
+    def _split_ezarc_declaration(summaries, items):
+        """Keep the original group price and packing totals when dividing it by source."""
+        base_keys = _STOCK_DECLARATION_KEYS[:3]
+        source_keys = _STOCK_DECLARATION_KEYS[3:]
+        by_group = items.groupby(base_keys, sort=False)
+        affected = set(items.loc[items['外部开票'], base_keys].itertuples(index=False, name=None))
+        apportioned_fields = ['箱数', '箱子总毛重（kg）', '共重净重KGS', '体积']
+        records = []
+        for summary in summaries.to_dict('records'):
+            group = tuple(summary[key] for key in base_keys)
+            if group not in affected:
+                records.append(summary)
+                continue
+            previous = dict.fromkeys(apportioned_fields, 0)
+            allocated_qty = 0
+            for source, rows in by_group.get_group(group).groupby(source_keys, sort=False):
+                qty = rows['备货数量'].sum()
+                allocated_qty += qty
+                share = allocated_qty / summary['备货数量']
+                first = rows.iloc[0]
+                line = dict(summary, SKU=first['SKU'], 备货数量=qty,
+                            总价=round(qty * summary['申报单价'], 2),
+                            总PCS=round(rows['总PCS'].sum(), 2),
+                            申报总价_未含运费=rows['申报总价_未含运费'].sum(),
+                            供应商名称=first['供应商名称'], 采购员=first['采购员'])
+                line.update(zip(source_keys, source))
+                for field in apportioned_fields:
+                    cumulative = share * summary[field]
+                    if field == '箱数':
+                        cumulative = math.floor(cumulative + 0.5)
+                    else:
+                        cumulative = round(cumulative, 2)
+                    line[field] = round(cumulative - previous[field], 2)
+                    previous[field] = cumulative
+                records.append(line)
+        return pd.DataFrame(records, columns=summaries.columns)
+
     def _prepare_declaration_data(self, invoice_filepath: str, product_filepath: str,
                                   product_name_filepath: str, site_address_filepath: str,
-                                  flag: bool) -> None:
+                                  flag: bool, *, refresh_maintenance: bool = False) -> None:
         cache_key = (invoice_filepath, product_filepath, product_name_filepath, site_address_filepath, flag)
         cached = self._prepared_cache.get(cache_key)
-        if cached is not None:
+        if cached is not None and not (refresh_maintenance and cached['uses_maintenance']):
             self.shipping_details = copy.deepcopy(cached['shipping_details'])
             self.result_df = cached['result_df'].copy()
+            self.company_info_index = cached['company_info_index']
+            self._ezarc_register_data = cached['ezarc_register_data']
+            self.packing_list_df = cached['packing_list_df']
+            self.ezarc_maintenance_update = None
             self.lcl_flag = flag
             return
 
@@ -464,7 +563,11 @@ class CustomsDeclaration:
 
         self._prepared_cache[cache_key] = {
             'shipping_details': copy.deepcopy(self.shipping_details),
-            'result_df': self.result_df.copy()
+            'result_df': self.result_df.copy(),
+            'company_info_index': self.company_info_index,
+            'ezarc_register_data': self._ezarc_register_data,
+            'packing_list_df': self.packing_list_df,
+            'uses_maintenance': self.ezarc_maintenance_update is not None,
         }
 
     def _get_product_name_df(self, product_name_filepath: str) -> pd.DataFrame:
@@ -668,16 +771,7 @@ class CustomsDeclaration:
         brand_df = product_df[['*SKU', '品牌']].drop_duplicates().rename(columns={'*SKU': 'SKU', '品牌': '店铺'})
         invoice_details_df = invoice_details_df.merge(brand_df, on='SKU', how='left')
 
-        shop_series = invoice_details_df['店铺'].astype(str).str.upper()
-        invoice_details_df['店铺'] = np.select(
-            [
-                shop_series.str.contains("EZARC", na=False),
-                shop_series.str.contains("TOLESA", na=False),
-                shop_series.str.contains("LIBRATON", na=False),
-            ],
-            ["EZARC", "TOLESA", "LIBRATON"],
-            default=shop_series,
-        )
+        invoice_details_df['店铺'] = self._normalize_stock_shop(invoice_details_df['店铺'])
 
         # 根据店铺关键词确定公司抬头
         shop_series = invoice_details_df['店铺'].dropna().astype(str).str.upper()
@@ -900,7 +994,7 @@ class CustomsDeclaration:
         # 新增是否含金刚石列
         merge_df['是否含金刚石'] = merge_df['材质'].str.contains('金刚石', na=False)
 
-        declaration_group_cols = ['报关中文品名', '是否含金刚石', '品牌', '境内货源地', '境内货源地显示']
+        declaration_group_cols = _STOCK_DECLARATION_KEYS
 
         # 根据报关中文品名、是否含金刚石、品牌、境内货源地进行分组，汇总备货数量、总PCS、申报总价、总体积、箱数
         sum_df = merge_df.groupby(declaration_group_cols).agg({
@@ -1085,7 +1179,7 @@ class CustomsDeclaration:
         result_df = result_df[
             ['SKU', '报关中文品名', '备货数量', '箱数', '包装种类', '含运费申报单价', '含运费申报总价',
              '箱子毛重（kg）', '总重量（kg）-箱子', '每件净重KGS', '共重净重KGS', '箱子长度（cm）', '箱子宽度（cm）',
-             '箱子高度（cm）', '总体积（m³）-箱子', '总PCS', '是否含金刚石', '申报总价_未含运费',
+             '箱子高度（cm）', '总体积（m³）-箱子', '总PCS', '是否含金刚石', '申报总价_未含运费', '品牌',
              '境内货源地', '境内货源地显示', '供应商名称', '采购员']]
 
         # 重命名列
@@ -1098,6 +1192,7 @@ class CustomsDeclaration:
         result_df = result_df.merge(name_df, left_on="报关中文品名", right_on="报关品名", how="left")
         # 删除'报关品名'列
         result_df.drop(columns=['报关品名'], inplace=True)
+        result_df = self._apply_ezarc_sources(merge_df, result_df, invoice_df)
 
         result_df = result_df[
             ['SKU', '报关中文品名', '英文品名', 'HS CODE', '备货数量', '单位', '箱数', '包装种类', '申报单价', '总价',
@@ -1211,7 +1306,7 @@ class CustomsDeclaration:
         # 新增是否含金刚石列
         merge_df['是否含金刚石'] = merge_df['材质'].str.contains('金刚石', na=False)
 
-        declaration_group_cols = ['报关中文品名', '是否含金刚石', '品牌', '境内货源地', '境内货源地显示']
+        declaration_group_cols = _STOCK_DECLARATION_KEYS
 
         # 对数据进行分组，对同一报关中文品名、是否含金刚石、品牌、境内货源地分组，合计申报总价、备货数量、总重量（kg）-箱子、箱数、总体积（m³）-箱子、'箱子总毛重（kg）'、'总PCS'
         sum_df = (merge_df
@@ -1275,6 +1370,8 @@ class CustomsDeclaration:
              '箱子宽度（cm）', '箱子高度（cm）', '体积']] = result_df[
             ['申报单价', '总价', '每件毛重KGS', '箱子总毛重（kg）', '每件净重KGS', '共重净重KGS', '箱子长度（cm）',
              '箱子宽度（cm）', '箱子高度（cm）', '体积']].round(2)
+
+        result_df = self._apply_ezarc_sources(merge_df, result_df, invoice_df)
 
         # 列顺序
         result_df = result_df[
@@ -1572,13 +1669,15 @@ class CustomsDeclaration:
         ]
 
         # 插入的数据
-        result_data = self.result_df.values.tolist()
-        insert_data = []
-        for temp_data in result_data:
-            insert_data.append(
-                [self.shipping_details['mark'], temp_data[0], temp_data[2], temp_data[4],
-                 'SETS' if temp_data[5] == '套' else 'PCS', temp_data[6], 'CTNS',
-                 temp_data[11], temp_data[13], temp_data[14], temp_data[15], temp_data[16], temp_data[17]])
+        packing_df = self.packing_list_df if self.packing_list_df is not None else self.result_df
+        packing_columns = ['SKU', '英文品名', '备货数量', '单位', '箱数', '箱子总毛重（kg）', '共重净重KGS',
+                           '箱子长度（cm）', '箱子宽度（cm）', '箱子高度（cm）', '体积']
+        insert_data = [
+            [self.shipping_details['mark'], sku, name, qty, 'SETS' if unit == '套' else 'PCS', boxes, 'CTNS',
+             gross, net, length, width, height, volume]
+            for sku, name, qty, unit, boxes, gross, net, length, width, height, volume
+            in packing_df[packing_columns].itertuples(index=False, name=None)
+        ]
         # 数据行的长度
         data_row = len(insert_data)
 
@@ -2659,13 +2758,21 @@ class CustomsDeclaration:
                 last_data_row = row_idx
                 break
 
-        existing_invoice_numbers = set()
-        for row_idx in range(data_start_row, last_data_row + 1):
-            order_no = ws.cell(row=row_idx, column=5).value
-            if not _is_blank(order_no):
-                existing_invoice_numbers.add(str(order_no).strip())
-
-        if invoice_number in existing_invoice_numbers:
+        existing_rows = [idx for idx in range(data_start_row, last_data_row + 1)
+                         if str(ws.cell(row=idx, column=5).value).strip() == invoice_number]
+        if existing_rows:
+            if self.ezarc_maintenance_update is not None:
+                columns = {8: '商品金额', 9: '运杂费', 13: 'HS CODE', 14: '报关中文品名', 15: '计量单位代码',
+                           17: quantity_col, 18: '申报单价', 19: '总价'}
+                expected = list(declaration_df[list(columns.values())].itertuples(index=False, name=None))
+                saved = [tuple(ws.cell(row=idx, column=col).value for col in columns) for idx in existing_rows]
+                if saved == expected:
+                    wb.close()
+                    log_message(f'申报文件已有相同的订单明细，复用 {invoice_number}')
+                    return
+                wb.close()
+                raise ValueError(f'申报文件中订单编号 {invoice_number} 的已有明细与本次不一致，请核对后重试')
+            wb.close()
             raise ValueError(f"申报文件中已存在订单编号：{invoice_number}，禁止重复追加")
 
         start_row = max(data_start_row, last_data_row + 1)
@@ -2795,16 +2902,7 @@ class CustomsDeclaration:
             brand_df = brand_df[['*SKU', '品牌']].drop_duplicates().rename(columns={'*SKU': 'SKU', '品牌': '店铺'})
             invoice_details_df = invoice_details_df.merge(brand_df, on='SKU', how='left')
 
-        shop_series = invoice_details_df['店铺'].astype(str).str.upper()
-        invoice_details_df['店铺'] = np.select(
-            [
-                shop_series.str.contains("EZARC", na=False),
-                shop_series.str.contains("TOLESA", na=False),
-                shop_series.str.contains("LIBRATON", na=False),
-            ],
-            ["EZARC", "TOLESA", "LIBRATON"],
-            default=shop_series,
-        )
+        invoice_details_df['店铺'] = self._normalize_stock_shop(invoice_details_df['店铺'])
         # invoice_details_df.loc[invoice_details_df['店铺'] == "SIXPRAY", '店铺'] = "TOLESA"
         invoice_details_df = invoice_details_df[
             ['SKU', '店铺', '物流中心编码', '备货单号', '发货仓库（产品）', '物流商', '收货仓库']]
@@ -3046,11 +3144,65 @@ class CustomsDeclaration:
                 raise Exception(
                     f"{e}")
 
+    def _build_ezarc_internal_register(self):
+        items, summaries = self._ezarc_register_data
+        internal = items.loc[~items['外部开票']]
+        rows = expand_ezarc_internal_skus(internal, _STOCK_DECLARATION_KEYS, summaries, '备货数量')
+        invoice_number = self.shipping_details.get('invoice_number')
+        if not invoice_number:
+            raise ValueError('发票号为空，无法登记报关开票，请检查轨迹信息（新版）的查询单号。')
+        rows = rows.assign(
+            报关渠道='海外仓', 合同号=invoice_number, 出口日期='', 预录单编号='',
+            店铺=self._normalize_stock_shop(rows['品牌']), 数量=rows['备货数量'],
+            币别=self.shipping_details.get('currency', 'USD'),
+        )
+        rows['报关方式（9710/一般贸易）'] = 9710
+        rows['成交方式(FOB/CIF/CFR)'] = 'CFR'
+        rows['开票/报关品名'] = rows['报关中文品名']
+        return rows[[
+            '报关渠道', '合同号', '出口日期', '预录单编号', '报关方式（9710/一般贸易）', '成交方式(FOB/CIF/CFR)',
+            '店铺', '报关中文品名', 'SKU', '备货数量', '开票/报关品名', '英文品名', 'HS CODE', '数量', '单位',
+            '申报单价', '总价', '币别',
+        ]].reset_index(drop=True)
+
+    def _build_ezarc_register_entries(self, register_filepath):
+        items, summaries = self._ezarc_register_data
+        invoice_number = self.shipping_details.get('invoice_number')
+        if not invoice_number:
+            raise ValueError('发票号为空，无法登记报关开票，请检查轨迹信息（新版）的查询单号。')
+        entries = []
+        if (~items['外部开票']).any():
+            internal = self._build_ezarc_internal_register()
+            entries.append((internal, register_filepath, '2026（内部开票）', internal['店铺'].iloc[0]))
+
+        def join_labels(values):
+            labels = values.dropna().astype(str).str.strip()
+            return '、'.join(dict.fromkeys(label for label in labels if label))
+
+        external_rows = []
+        currency = self.shipping_details.get('currency', 'USD')
+        for key, rows in items.loc[items['外部开票']].groupby(_STOCK_DECLARATION_KEYS):
+            summary = summaries.loc[key, :]
+            external_rows.append([
+                '海外仓', invoice_number, '', '', 9710, 'EZARC', key[0], join_labels(rows['SKU']),
+                summary['HS CODE'], summary['备货数量'], summary['单位'], summary['申报单价'], summary['总价'],
+                currency, join_labels(rows['供应商名称']), join_labels(rows['采购员']),
+            ])
+        if external_rows:
+            columns = ['报关渠道', '合同号', '出口日期', '预录单编号', '报关方式', '品牌', '品名', 'SKU',
+                       'HS编码', '数量', '单位', '单价', '总价', '币别', '供应商名称', '采购员']
+            entries.append((pd.DataFrame(external_rows, columns=columns), register_filepath, '2026（外部开票）', 'EZARC'))
+        return entries
+
     def build_invoicing_register_df(self, invoice_filepath: str, product_filepath: str,
                                     lumiya_register_filepath: str, easycan_register_filepath: str,
                                     sutong_register_filepath: str, liulang_register_filepath: str,
                                     jiangsheng_register_filepath: str) -> tuple[pd.DataFrame, str, str, str]:
         """构建报关开票登记数据与目标表信息"""
+        if self._ezarc_register_data is not None:
+            rows = self._build_ezarc_internal_register()
+            brand = rows['店铺'].iloc[0]
+            return rows, easycan_register_filepath, '2026（内部开票）', brand
 
         # 设置默认值,报关方式、成交方式、供应商名称、币别
         transaction_method = "CFR"
@@ -3171,7 +3323,10 @@ class CustomsDeclaration:
             self, invoice_filepath: str, product_filepath: str, lumiya_register_filepath: str,
             easycan_register_filepath: str, sutong_register_filepath: str, liulang_register_filepath: str,
             jiangsheng_register_filepath: str) -> list[tuple[pd.DataFrame, str, str, str]]:
-        """构建报关开票登记写入项，鲁米亚宁波德韵拆到外部开票表。"""
+        """构建报关开票登记写入项。"""
+        if self._ezarc_register_data is not None:
+            return self._build_ezarc_register_entries(easycan_register_filepath)
+
         register_df, register_filepath, sheet_name, brand = self.build_invoicing_register_df(
             invoice_filepath, product_filepath, lumiya_register_filepath, easycan_register_filepath,
             sutong_register_filepath, liulang_register_filepath, jiangsheng_register_filepath
@@ -3196,11 +3351,12 @@ class CustomsDeclaration:
         ]
 
     def write_invoicing_register(self, register_df: pd.DataFrame, register_filepath: str,
-                                 sheet_name: str, deleted_rows: int) -> int:
+                                 sheet_name: str, deleted_rows: int, *, workbook=None) -> int:
         """写入报关开票登记数据"""
+        owns_workbook = workbook is None
         try:
-            # 打开目标Excel文件
-            workbook = load_workbook(register_filepath)
+            if owns_workbook:
+                workbook = load_workbook(register_filepath)
             worksheet = workbook[sheet_name]
 
             # 找到工作表的最后一行
@@ -3271,10 +3427,10 @@ class CustomsDeclaration:
             for min_row, max_row, min_col, max_col in ranges_to_restore:
                 worksheet.merge_cells(start_row=min_row, start_column=min_col, end_row=max_row, end_column=max_col)
 
-            # 保存文件
-            workbook.save(register_filepath)
+            if not owns_workbook:
+                return self.find_last_data_row_ws(worksheet)
 
-            # 从文件实际读取登记后总行数
+            workbook.save(register_filepath)
             actual_total = self.find_last_data_row(register_filepath, sheet_name)
             log_message(
                 f"登记报关开票 -> 文件: {os.path.basename(register_filepath)}, "
@@ -3291,6 +3447,49 @@ class CustomsDeclaration:
             else:
                 raise Exception(
                     f"{e}")
+        finally:
+            if owns_workbook and workbook is not None:
+                workbook.close()
+
+    def _write_ezarc_invoicing_register(self, entries):
+        path = Path(entries[0][1])
+        invoice = self.shipping_details['invoice_number']
+        owner_file = path.with_name(f'~${path.name}')
+        staged_path = None
+        with workbook_write_lock(path, '易达报关明细'):
+            if owner_file.exists():
+                raise PermissionError('易达报关明细正在被占用，请关闭后重试')
+            snapshot = path.read_bytes()
+            workbook = load_workbook(BytesIO(snapshot))
+            try:
+                for _, _, sheet_name, _ in entries:
+                    if sheet_name not in workbook.sheetnames:
+                        raise ValueError(f'易达报关明细缺少工作表：{sheet_name}')
+                    if workbook[sheet_name]['B1'].value != '合同号':
+                        raise ValueError(f'{sheet_name}的 B 列须为“合同号”')
+                for sheet_name in ('2026（内部开票）', '2026（外部开票）'):
+                    if sheet_name in workbook.sheetnames:
+                        self.check_invoice_number_in_sheet(workbook[sheet_name], invoice, '合同号')
+                for frame, _, sheet_name, _ in entries:
+                    expected = self.find_last_data_row_ws(workbook[sheet_name]) + len(frame)
+                    actual = self.write_invoicing_register(frame, str(path), sheet_name, 0, workbook=workbook)
+                    if actual != expected:
+                        raise ValueError(f'{sheet_name}登记行数校验失败，原表未更新')
+                with NamedTemporaryFile(dir=path.parent, prefix='.ezarc-register-', suffix='.tmp', delete=False) as tmp:
+                    staged_path = Path(tmp.name)
+                    workbook.save(tmp)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                if owner_file.exists() or path.read_bytes() != snapshot:
+                    raise RuntimeError('易达报关明细在登记期间被打开或修改，原表未更新，请重试')
+                os.replace(staged_path, path)
+            finally:
+                workbook.close()
+                if staged_path is not None:
+                    staged_path.unlink(missing_ok=True)
+        for frame, _, sheet_name, brand in entries:
+            log_message(f'登记报关开票 -> 文件: {path.name}, Sheet: {sheet_name}, '
+                        f'本次新增行数: {len(frame)}, 合同号: {invoice}, 店铺: {brand}')
 
     def register_invoicing(self, invoice_filepath: str, product_filepath: str, lumiya_register_filepath: str,
                            easycan_register_filepath: str, sutong_register_filepath: str,
@@ -3300,6 +3499,9 @@ class CustomsDeclaration:
             invoice_filepath, product_filepath, lumiya_register_filepath, easycan_register_filepath,
             sutong_register_filepath, liulang_register_filepath, jiangsheng_register_filepath
         )
+        if register_entries and self._ezarc_register_data is not None:
+            self._write_ezarc_invoicing_register(register_entries)
+            return
         for register_df, register_filepath, sheet_name, _brand in register_entries:
             self.write_invoicing_register(register_df, register_filepath, sheet_name, 0)
 
@@ -3344,6 +3546,10 @@ class CustomsDeclaration:
                     raise Exception(
                         f"登记校验失败：出运明细行数不匹配，预计行数:{expected_rows}，实际行数:{actual_rows}"
                     )
+
+            if register_entries and self._ezarc_register_data is not None:
+                self._write_ezarc_invoicing_register(register_entries)
+                register_entries = []
 
             for register_df, register_filepath, invoicing_sheet, _brand in register_entries:
                 register_original_rows = self.find_last_data_row(register_filepath, invoicing_sheet)

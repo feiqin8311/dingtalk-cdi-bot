@@ -224,15 +224,56 @@ def test_register_all_documents_writes_split_quantity_to_both_ezarc_sheets(tmp_p
         assert internal[2][1] == external[2][1] == '26EA1'
         assert [(row[8], row[9]) for row in internal[2:]] == [('200N', 250), ('unmatched', 25), ('with-diamond', 15)]
         assert [row[10:18] for row in internal[2:]] == [
+            ('锯片', 'Saw Blade', '8202911000', 250, '件', 2, 500, 'USD'),
+            ('锯片', 'Saw Blade', '8202911000', 25, '件', 2, 50, 'USD'),
             ('锯片', 'Saw Blade', '8202911000', 15, '件', 3, 45, 'USD'),
-            ('锯片', 'Saw Blade', '8202911000', 275, '件', 2, 550, 'USD'),
-            (None,) * 8,
         ]
         assert [(row[7], row[9], row[11], row[12], row[14]) for row in external[2:]] == [
             ('200N', 50, 2, 100, '南京供应商'),
         ]
     finally:
         book.close()
+
+
+@pytest.mark.parametrize('mode', ['non_lcl', 'lcl', 'us_lcl'])
+def test_all_internal_register_aggregates_duplicate_skus_and_keeps_group_price(mode):
+    generator = CustomsDeclaration()
+    generator.company_info_index = 0
+    generator.shipping_details.update(generator.company_info[0])
+    generator.shipping_details.update(brand='EZARC', invoice_number='26EA1', currency='USD', freight=0)
+    packing = pd.DataFrame([
+        {'发货单号': order, 'SKU': sku, '品名': '锯片', '发货数量': qty, '单箱数量': qty,
+         '箱数': 1, '箱子毛重（kg）': 15., '总重量（kg）-箱子': 15., 'CBM（m³）-箱子': .048,
+         '总体积（m³）-箱子': .048, '箱子长度（cm）': 40., '箱子宽度（cm）': 30., '箱子高度（cm）': 40.}
+        for order, sku, qty in [('A', 'X', 10), ('B', 'X', 10), ('C', 'Y', 20)]
+    ])
+    details = pd.DataFrame({'SKU': ['X', 'Y'], '店铺': 'EZARC'})
+    products = pd.DataFrame({
+        '*SKU': details['SKU'], '报关中文品名': '锯片', '单品毛重(g)': 1, '材质': '钢',
+        '外箱规格长(cm)': 40, '外箱规格宽(cm)': 30, '外箱规格高(cm)': 40, '单箱数量(pcs)': 20,
+        '货源地': HANGZHOU_SOURCE, '供应商名称': '内部供应商', '报关用采购成本(CNY)': 10,
+    })
+    names = pd.DataFrame([{'报关品名': '锯片', '英文品名': 'Saw Blade', 'HS CODE': '8202911000', '单位': '套'}])
+    prices = pd.DataFrame({'*SKU': details['SKU'], '申报单价': [5.20, 5.32]})
+    args = ('invoice.xlsx', 'products.xlsx', 'names.xlsx', 'sites.xlsx')
+    with patch.object(generator, 'get_basic_information', return_value=(packing, details, products)), \
+            patch.object(generator, '_get_product_name_df', return_value=names), \
+            patch.object(generator, 'process_declared_unit_price', return_value=prices), \
+            patch.object(generator, 'calculate_shipping_costs'), \
+            patch('Invoice_Data.plan_ezarc_sources', return_value=({}, None)):
+        if mode == 'non_lcl':
+            generator.process_invoice(*args)
+        else:
+            generator.lcl_situation(*args, lcl_us=mode == 'us_lcl')
+
+    [(internal, path, sheet, _, _)] = generator.build_invoicing_register_entries(*args[:2], '', 'ezarc.xlsx', '', '', '')
+    assert (path, sheet) == ('ezarc.xlsx', '2026（内部开票）')
+    columns = ['SKU', '发货数量', '数量', '单价', '总价']
+    assert list(internal[columns].itertuples(index=False, name=None)) == [
+        ('X', 20, 20, 5.26, 105.20),
+        ('Y', 20, 20, 5.26, 105.20),
+    ]
+    assert internal['总价'].sum() == generator.result_df['总价'].sum()
 
 
 @pytest.mark.parametrize(('prices', 'expected_unit_price', 'expected_total'), [
@@ -317,7 +358,9 @@ def test_us_lcl_sums_sku_quantities_before_splitting_shared_cartons(tmp_path):
         assert path.read_bytes() == original  # Data preparation never writes the shared workbook.
         entries = generator.build_invoicing_register_entries('invoice.xlsx', 'products.xlsx', '', 'ezarc.xlsx', '', '', '')
         assert entries[0][0].set_index('SKU')['发货数量'].to_dict() == {'100': 300, '200N': 1840, 'missing': 90}
-        assert sorted(entries[0][0]['数量'].dropna()) == [300, 1930]
+        internal = entries[0][0].set_index('SKU')
+        assert internal['数量'].to_dict() == {'100': 300, '200N': 1840, 'missing': 90}
+        assert internal['总价'].to_dict() == {'100': 606, '200N': 3716.8, 'missing': 181.8}
         assert entries[1][0].set_index('SKU')['数量'].to_dict() == {'200N': 160, '300N': 40}
 
         # The default path neither reads maintenance nor retains any preceding US state.

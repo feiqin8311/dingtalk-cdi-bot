@@ -127,23 +127,32 @@ def plan_ezarc_sources(path, invoice_number, quantities):
 ALLOCATION_FIELDS = ('总重量（kg）-箱子', '总体积（m³）-箱子', '箱子总毛重（kg）', '运费分摊', '总PCS', '申报总价')
 
 
-def split_ezarc_rows(rows, allocations, *, fields=ALLOCATION_FIELDS, split_cartons=True):
+def split_ezarc_rows(rows, allocations, *, fields=ALLOCATION_FIELDS, split_cartons=True, quantity_column='发货数量'):
     if split_cartons:
         fields = (*fields, '箱数')
+    remaining = {sku: allocation.hangzhou for sku, allocation in allocations.items() if allocation.external}
     result = []
     for row in rows.to_dict('records'):
-        allocation = allocations.get(row['SKU'])
+        sku = sku_key(row['SKU'])
         row['外部开票'] = False
         if split_cartons:
             row['报关箱数'] = row['箱数']
-        if allocation is None or not allocation.external:
+        if sku not in remaining:
             result.append(row)
             continue
-        actual = dict(row, 发货数量=allocation.external, 境内货源地=allocation.source,
-                      境内货源地显示=source_display(allocation.source), 供应商名称=allocation.supplier, 外部开票=True)
-        if allocation.hangzhou:
-            ratio = allocation.hangzhou / row['发货数量']
-            internal = dict(row, 发货数量=allocation.hangzhou)
+        quantity = _quantity(row[quantity_column], f'SKU {sku} {quantity_column}')
+        hangzhou = min(quantity, remaining[sku])
+        remaining[sku] -= hangzhou
+        if hangzhou == quantity:
+            result.append(row)
+            continue
+        allocation = allocations[sku]
+        actual = dict(row, 境内货源地=allocation.source, 境内货源地显示=source_display(allocation.source),
+                      供应商名称=allocation.supplier, 外部开票=True)
+        actual[quantity_column] = quantity - hangzhou
+        if hangzhou:
+            ratio = hangzhou / quantity
+            internal = {**row, quantity_column: hangzhou}
             for field in fields:
                 internal[field] = row[field] * ratio
                 actual[field] = row[field] - internal[field]
