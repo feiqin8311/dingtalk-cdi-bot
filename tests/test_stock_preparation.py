@@ -329,6 +329,163 @@ class StockLclBoxCountTests(unittest.TestCase):
         calculate_freight.assert_called_once_with(0.08, 24.0)
 
 
+class StockInternalInvoiceTests(unittest.TestCase):
+    def test_writes_each_sku_with_its_declaration_group_price_in_both_modes(self):
+        sheet_name = '2026（内部开票）'
+        for lcl in (False, True):
+            with self.subTest(lcl=lcl), tempfile.TemporaryDirectory() as tmp:
+                maintenance_path = os.path.join(tmp, 'maintenance.xlsx')
+                maintenance = Workbook()
+                maintenance.active.title = '易达直采'
+                maintenance.active.append(['SKU', '供应商名称', '货源地', '结余需报关数量'])
+                maintenance.save(maintenance_path)
+                maintenance.close()
+                generator = CustomsDeclaration(maintenance_path=maintenance_path)
+                generator.company_info_index = 0
+                generator.shipping_details.update(generator.company_info[0])
+                generator.shipping_details.update(invoice_number='STOCK-TEST', currency='USD', freight=0)
+                packing = pd.DataFrame([
+                    {'备货单号': order, 'SKU': sku, '品名': '锯片', '备货数量': qty, '单箱数量': qty,
+                     '箱数': 1, '箱子毛重（kg）': 12., '总重量（kg）-箱子': 12., '总体积（m³）-箱子': .04,
+                     '箱子长度（cm）': 50., '箱子宽度（cm）': 40., '箱子高度（cm）': 20.}
+                    for order, sku, qty in [('A', 'X', 4), ('B', 'X', 6), ('C', 'Y', 10), ('D', 'Z', 5)]
+                ])
+                products = pd.DataFrame({
+                    '*SKU': ['X', 'Y', 'Z'], '报关中文品名': '锯片', '材质': '钢', '货源地': '杭州',
+                    '品牌': ['EZARC-US', 'EZARC-US', 'TOLESA'], '报关用采购成本(CNY)': 1,
+                    '单品毛重(g)': 100, '外箱规格长(cm)': 50, '外箱规格宽(cm)': 40, '外箱规格高(cm)': 20,
+                    '单箱数量(pcs)': 10,
+                })
+                details = pd.DataFrame({'SKU': products['*SKU'], '店铺': ['EZARC', 'EZARC', 'TOLESA']})
+                names = pd.DataFrame([{'报关品名': '锯片', '英文品名': 'Saw Blade', 'HS CODE': '8202911000', '单位': '套'}])
+                prices = pd.DataFrame({'*SKU': products['*SKU'], '申报单价': [5.20, 5.32, 8.10]})
+                register_path = os.path.join(tmp, 'register.xlsx')
+                book = Workbook()
+                book.active.title = sheet_name
+                book.active.append(['报关渠道', '合同号'])
+                book.save(register_path)
+                book.close()
+                args = ('stock.xlsx', 'products.xlsx', 'names.xlsx', 'sites.xlsx')
+                with (
+                    patch.object(generator, 'get_basic_information', return_value=(packing, details, products)) as basic,
+                    patch.object(generator, 'process_declared_unit_price', return_value=prices),
+                    patch.object(generator, '_get_product_name_df', return_value=names),
+                    patch.object(generator, 'calculate_shipping_costs'),
+                    patch('Stock_Preparation.append_call_record'), patch('Stock_Preparation.log_message'),
+                ):
+                    generator._prepare_declaration_data(*args, lcl)
+                    # Registration must recover the SKU details together with the cached declaration.
+                    generator.result_df = None
+                    generator._ezarc_register_data = None
+                    generator.company_info_index = 1
+                    generator.flow.register_all_documents(
+                        args[0], '', args[1], lumiya_register_filepath='', easycan_register_filepath=register_path,
+                        sutong_register_filepath='', liulang_register_filepath='', jiangsheng_register_filepath='',
+                        product_name_filepath=args[2], site_address_filepath=args[3], flag=lcl, register_shipping=False,
+                    )
+                basic.assert_called_once()
+                self.assertEqual(generator.shipping_details['TOTAL_PRICE'], 145.70)
+                workbook = load_workbook(register_path, data_only=True)
+                try:
+                    sheet = workbook[sheet_name]
+                    rows = list(sheet.iter_rows(min_row=2, values_only=True))
+                    self.assertEqual([row[:2] for row in rows], [('海外仓', 'STOCK-TEST'), ('海外仓', None), ('海外仓', None)])
+                    self.assertIn('B2:B4', sheet.merged_cells)
+                    self.assertEqual([row[6:] for row in rows], [
+                        ('EZARC', '锯片', 'X', 10, '锯片', 'Saw Blade', '8202911000', 10, '套', 5.26, 52.60, 'USD'),
+                        ('EZARC', '锯片', 'Y', 10, '锯片', 'Saw Blade', '8202911000', 10, '套', 5.26, 52.60, 'USD'),
+                        ('TOLESA', '锯片', 'Z', 5, '锯片', 'Saw Blade', '8202911000', 5, '套', 8.10, 40.50, 'USD'),
+                    ])
+                finally:
+                    workbook.close()
+
+
+class StockEzarcSourceTests(unittest.TestCase):
+    def test_both_modes_split_duplicate_sku_and_replay_the_saved_ticket(self):
+        for lcl in (False, True):
+            with self.subTest(lcl=lcl), tempfile.TemporaryDirectory() as tmp:
+                maintenance_path = os.path.join(tmp, 'maintenance.xlsx')
+                register_path = os.path.join(tmp, 'register.xlsx')
+                ticket = 'STOCK-2026'
+
+                def save_maintenance(balance, recorded=None):
+                    book = Workbook()
+                    sheet = book.active
+                    sheet.title = '易达直采'
+                    sheet.append(['SKU', '供应商名称', '货源地', '结余需报关数量'] + ([ticket] if recorded is not None else []))
+                    sheet.append([801103, '海联测试', '33049 嘉兴', balance, recorded])
+                    book.save(maintenance_path)
+                    book.close()
+
+                save_maintenance(6)
+                internal_sheet, external_sheet = '2026（内部开票）', '2026（外部开票）'
+                book = Workbook()
+                book.active.title = internal_sheet
+                book.active.append(['报关渠道', '合同号'])
+                book.create_sheet(external_sheet).append(['报关渠道', '合同号'])
+                book.save(register_path)
+                book.close()
+
+                generator = CustomsDeclaration(maintenance_path=maintenance_path)
+                generator.company_info_index = 0
+                generator.shipping_details.update(generator.company_info[0])
+                generator.shipping_details.update(invoice_number=ticket, currency='USD', freight=0)
+                packing = pd.DataFrame([
+                    {'备货单号': 'A', 'SKU': '801103', '品名': '锯片', '备货数量': qty, '单箱数量': qty,
+                     '箱数': 1, '箱子毛重（kg）': 12., '总重量（kg）-箱子': 12., '总体积（m³）-箱子': .04,
+                     '箱子长度（cm）': 50., '箱子宽度（cm）': 40., '箱子高度（cm）': 20.}
+                    for qty in (4, 6)
+                ])
+                products = pd.DataFrame([{
+                    '*SKU': '801103', '报关中文品名': '锯片', '材质': '钢', '货源地': '杭州', '品牌': 'EZARC-US',
+                    '报关用采购成本(CNY)': 1, '单品毛重(g)': 100, '外箱规格长(cm)': 50,
+                    '外箱规格宽(cm)': 40, '外箱规格高(cm)': 20, '单箱数量(pcs)': 10,
+                    '供应商名称': '原供应商', '采购员': '测试采购员',
+                }])
+                details = pd.DataFrame([{'SKU': '801103', '店铺': 'EZARC'}])
+                names = pd.DataFrame([{'报关品名': '锯片', '英文品名': 'Saw Blade', 'HS CODE': '8202911000', '单位': '套'}])
+                prices = pd.DataFrame([{'*SKU': '801103', '申报单价': 7.25}])
+                args = ('stock.xlsx', 'products.xlsx', 'names.xlsx', 'sites.xlsx')
+                with (
+                    patch.object(generator, 'get_basic_information', side_effect=lambda *_: (packing.copy(), details, products)),
+                    patch.object(generator, 'process_declared_unit_price', return_value=prices),
+                    patch.object(generator, '_get_product_name_df', return_value=names),
+                    patch.object(generator, 'calculate_shipping_costs'),
+                    patch('Stock_Preparation.append_call_record'), patch('Stock_Preparation.log_message'),
+                ):
+                    generator._prepare_declaration_data(*args, lcl, refresh_maintenance=True)
+                    lines = generator.result_df.set_index('境内货源地')
+                    self.assertEqual(lines['备货数量'].to_dict(), {'33019 杭州其他': 6, '33049 嘉兴': 4})
+                    self.assertEqual(lines['总价'].to_dict(), {'33019 杭州其他': 43.5, '33049 嘉兴': 29.0})
+                    self.assertEqual(lines.loc['33049 嘉兴', '供应商名称'], '海联测试')
+                    self.assertEqual(generator.ezarc_maintenance_update.deductions, ((2, 6, 6),))
+                    expected_boxes = 1 if lcl else 2
+                    self.assertEqual(lines['箱数'].sum(), expected_boxes)
+                    for column in ('箱数', '箱子总毛重（kg）', '共重净重KGS', '体积', '备货数量', '总价'):
+                        self.assertAlmostEqual(lines[column].sum(), generator.packing_list_df[column].sum())
+
+                    generator.flow.register_all_documents(
+                        args[0], '', args[1], lumiya_register_filepath='', easycan_register_filepath=register_path,
+                        sutong_register_filepath='', liulang_register_filepath='', jiangsheng_register_filepath='',
+                        product_name_filepath=args[2], site_address_filepath=args[3], flag=lcl, register_shipping=False,
+                    )
+
+                    save_maintenance(0, recorded=6)
+                    generator._prepare_declaration_data(*args, lcl, refresh_maintenance=True)
+                    self.assertEqual(generator.ezarc_maintenance_update.deductions, ())
+                    pd.testing.assert_frame_equal(generator.result_df.set_index('境内货源地'), lines)
+
+                book = load_workbook(register_path, data_only=True)
+                try:
+                    internal = next(book[internal_sheet].iter_rows(min_row=2, values_only=True))
+                    external = next(book[external_sheet].iter_rows(min_row=2, values_only=True))
+                    self.assertEqual((internal[1], internal[8:10], internal[16]), (ticket, ('801103', 6), 43.5))
+                    self.assertEqual((external[1], external[7], external[9], external[12:16]),
+                                     (ticket, '801103', 4, (29, 'USD', '海联测试', '测试采购员')))
+                finally:
+                    book.close()
+
+
 class FindDataGroupOrderTests(unittest.TestCase):
     def setUp(self):
         _ELEMENTS_GROUP_CACHE.clear()
@@ -451,8 +608,11 @@ class StockFlowBehaviorTests(unittest.TestCase):
                 self.page_view_paths = []
                 self.log_messages = []
                 self.call_records = []
+                self.ezarc_maintenance_update = types.SimpleNamespace(
+                    invoice_number='INV-002', deductions=((2, 6, 6),),
+                )
 
-            def _prepare_declaration_data(self, *_args):
+            def _prepare_declaration_data(self, *_args, **_kwargs):
                 self.prepare_called = True
 
             def copy_declaration_template_file(self, output_dir):
@@ -485,7 +645,9 @@ class StockFlowBehaviorTests(unittest.TestCase):
                 patch("app.flows.stock_flow.finalize_workbook_page_setup"), \
                 patch("app.flows.stock_flow.os.makedirs"), \
                 patch("app.flows.stock_flow.export_workbook_to_pdf") as export_workbook_to_pdf, \
-                patch("app.flows.stock_flow.export_worksheet_to_pdf") as export_worksheet_to_pdf:
+                patch("app.flows.stock_flow.export_worksheet_to_pdf") as export_worksheet_to_pdf, \
+                patch("app.flows.stock_flow.write_ezarc_deductions") as write_deductions:
+            export_worksheet_to_pdf.side_effect = lambda *_: write_deductions.assert_not_called()
             flow.generate_all_documents(
                 "invoice.xlsx",
                 "product.xlsx",
@@ -513,6 +675,7 @@ class StockFlowBehaviorTests(unittest.TestCase):
         )
         export_workbook_to_pdf.assert_called_once_with(xlsx_path, pdf_path)
         export_worksheet_to_pdf.assert_called_once_with(xlsx_path, "合同", contract_pdf_path)
+        write_deductions.assert_called_once_with(generator.ezarc_maintenance_update)
         self.assertEqual(len(generator.call_records), 1)
         self.assertTrue(generator.call_records[0]["success"])
         self.assertEqual(render_detailed_list.call_count, 1)
@@ -645,6 +808,10 @@ class StockDeclarationTemplateTests(unittest.TestCase):
         try:
             wb.save(template_path)
 
+            generator.fill_declaration_template_file(template_path)
+            with self.assertRaisesRegex(ValueError, '禁止重复追加'):
+                generator.fill_declaration_template_file(template_path)
+            generator.ezarc_maintenance_update = object()
             generator.fill_declaration_template_file(template_path)
 
             result_wb = load_workbook(template_path)

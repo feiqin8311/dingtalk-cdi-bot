@@ -1,3 +1,16 @@
+def expand_ezarc_internal_skus(items, keys, summaries, quantity_column):
+    """Keep each declaration group's unit price when expanding it to SKU lines."""
+    rows = (items.groupby(['SKU', *keys], as_index=False, dropna=False)[quantity_column]
+            .sum().sort_values('SKU'))
+    rows = rows.join(summaries[['英文品名', 'HS CODE', '单位', '申报单价']], on=keys, validate='many_to_one')
+    missing_price = rows['申报单价'].isna()
+    if missing_price.any():
+        skus = '、'.join(rows.loc[missing_price, 'SKU'].astype(str).unique())
+        raise ValueError(f'易达内部开票缺少对应的报关组单价，请核对 SKU：{skus}')
+    rows['总价'] = (rows[quantity_column] * rows['申报单价']).round(2)
+    return rows
+
+
 def check_invoice_number_in_sheet(ws, invoice_number: str, column_name: str) -> int:
     col_idx = None
     for cell in ws[1]:

@@ -110,7 +110,7 @@ class ProcessingThread(QThread):
 
             # 初始化CustomsDeclaration()类
             if self.use_stock:
-                generator = stock_preparation.CustomsDeclaration()
+                generator = stock_preparation.CustomsDeclaration(maintenance_path=self.maintenance_path)
                 generator.flow.generate_all_documents(
                     self.input_paths[1],  # 备货单
                     self.input_paths[2],  # 产品信息单证专用
@@ -582,7 +582,7 @@ class QTInterface(QMainWindow):
             EZARC_MAINTENANCE_LABEL, self.ezarc_prod_path, len(self.file_dialog_labels) - 1,
         )
         self.ezarc_path_edit = ezarc_row.layout().itemAt(1).widget()
-        self.ezarc_path_edit.setToolTip("用于 EZARC 发货单的货源地拆分和扣减回写。测试模式固定使用共享测试目录。")
+        self.ezarc_path_edit.setToolTip("用于 EZARC 发货单和备货单的货源地拆分和扣减回写。测试模式固定使用共享测试目录。")
         settings_layout.addWidget(ezarc_row)
         settings_layout.addStretch()
 
