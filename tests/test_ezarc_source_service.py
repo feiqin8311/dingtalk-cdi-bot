@@ -224,9 +224,9 @@ def test_register_all_documents_writes_split_quantity_to_both_ezarc_sheets(tmp_p
         assert internal[2][1] == external[2][1] == '26EA1'
         assert [(row[8], row[9]) for row in internal[2:]] == [('200N', 250), ('unmatched', 25), ('with-diamond', 15)]
         assert [row[10:18] for row in internal[2:]] == [
-            ('锯片', 'Saw Blade', '8202911000', 250, '件', 2, 500, 'USD'),
-            ('锯片', 'Saw Blade', '8202911000', 25, '件', 2, 50, 'USD'),
             ('锯片', 'Saw Blade', '8202911000', 15, '件', 3, 45, 'USD'),
+            ('锯片', 'Saw Blade', '8202911000', 275, '件', 2, 550, 'USD'),
+            (None,) * 8,
         ]
         assert [(row[7], row[9], row[11], row[12], row[14]) for row in external[2:]] == [
             ('200N', 50, 2, 100, '南京供应商'),
@@ -236,7 +236,7 @@ def test_register_all_documents_writes_split_quantity_to_both_ezarc_sheets(tmp_p
 
 
 @pytest.mark.parametrize('mode', ['non_lcl', 'lcl', 'us_lcl'])
-def test_all_internal_register_aggregates_duplicate_skus_and_keeps_group_price(mode):
+def test_all_internal_register_keeps_detail_and_declaration_columns_separate(mode):
     generator = CustomsDeclaration()
     generator.company_info_index = 0
     generator.shipping_details.update(generator.company_info[0])
@@ -266,14 +266,15 @@ def test_all_internal_register_aggregates_duplicate_skus_and_keeps_group_price(m
         else:
             generator.lcl_situation(*args, lcl_us=mode == 'us_lcl')
 
-    [(internal, path, sheet, _, _)] = generator.build_invoicing_register_entries(*args[:2], '', 'ezarc.xlsx', '', '', '')
+    register_source = packing.assign(店铺='EZARC', 物流商单号='26EA1')
+    with patch.object(generator, 'register_combined_invoice', return_value=register_source), \
+            patch.object(generator, '_read_excel_cached', return_value=products):
+        [(internal, path, sheet, _, _)] = generator.build_invoicing_register_entries(*args[:2], '', 'ezarc.xlsx', '', '', '')
     assert (path, sheet) == ('ezarc.xlsx', '2026（内部开票）')
-    columns = ['SKU', '发货数量', '数量', '单价', '总价']
-    assert list(internal[columns].itertuples(index=False, name=None)) == [
-        ('X', 20, 20, 5.26, 105.20),
-        ('Y', 20, 20, 5.26, 105.20),
-    ]
-    assert internal['总价'].sum() == generator.result_df['总价'].sum()
+    assert list(internal[['SKU', '发货数量']].itertuples(index=False, name=None)) == [('X', 10), ('X', 10), ('Y', 20)]
+    assert internal['数量'].dropna().tolist() == [40]
+    assert internal['申报单价'].dropna().tolist() == [5.26]
+    assert internal['总价'].dropna().tolist() == [210.4]
 
 
 @pytest.mark.parametrize(('prices', 'expected_unit_price', 'expected_total'), [
@@ -358,9 +359,9 @@ def test_us_lcl_sums_sku_quantities_before_splitting_shared_cartons(tmp_path):
         assert path.read_bytes() == original  # Data preparation never writes the shared workbook.
         entries = generator.build_invoicing_register_entries('invoice.xlsx', 'products.xlsx', '', 'ezarc.xlsx', '', '', '')
         assert entries[0][0].set_index('SKU')['发货数量'].to_dict() == {'100': 300, '200N': 1840, 'missing': 90}
-        internal = entries[0][0].set_index('SKU')
-        assert internal['数量'].to_dict() == {'100': 300, '200N': 1840, 'missing': 90}
-        assert internal['总价'].to_dict() == {'100': 606, '200N': 3716.8, 'missing': 181.8}
+        internal = entries[0][0]
+        assert sorted(internal['数量'].dropna()) == [300, 1930]
+        assert sorted(internal['总价'].dropna()) == [606, 3898.6]
         assert entries[1][0].set_index('SKU')['数量'].to_dict() == {'200N': 160, '300N': 40}
 
         # The default path neither reads maintenance nor retains any preceding US state.
@@ -480,7 +481,7 @@ def test_ezarc_packing_list_splits_by_source_without_double_counting_cartons():
         book.close()
 
 
-def test_external_register_uses_the_same_lines_and_amounts_as_the_declaration():
+def test_external_register_expands_skus_and_matches_the_declaration_totals():
     g = CustomsDeclaration()
     g.company_info_index = 0
     g.lcl_flag = False
@@ -520,12 +521,17 @@ def test_external_register_uses_the_same_lines_and_amounts_as_the_declaration():
 
     entries = {sheet: frame for frame, _, sheet, _, _ in g._build_ezarc_register_entries('unused.xlsx')}
     external = entries['2026（外部开票）']
-    assert list(external[['HS编码', '数量', '单位', '单价', '总价']].itertuples(index=False, name=None)) == external_lines
-    by_sku = external.set_index('SKU')
-    merged = by_sku.loc['801401、801612、801905N']
-    assert (merged['数量'], merged['单价'], merged['总价']) == (174, 9.81, 1706.94)
-    assert (merged['供应商名称'], merged['采购员']) == ('供应商甲、供应商乙', '采购甲')
-    assert set(by_sku.index) == {'801401、801612、801905N', '802062', 'D1'}
+    grouped = external.groupby(['HS编码', '单位', '单价'], as_index=False)[['数量', '总价']].sum()
+    columns = ['HS编码', '数量', '单位', '单价', '总价']
+    assert sorted(grouped[columns].round({'总价': 2}).itertuples(index=False, name=None)) == sorted(external_lines)
+    columns = ['数量', '单价', '总价', '供应商名称', '采购员']
+    assert external.set_index('SKU')[columns].to_dict('index') == {
+        '801401': dict(zip(columns, (80, 9.81, 784.80, '供应商甲', '采购甲'))),
+        '801612': dict(zip(columns, (54, 9.81, 529.74, '供应商甲', '采购甲'))),
+        '801905N': dict(zip(columns, (40, 9.81, 392.40, '供应商乙', ''))),
+        '802062': dict(zip(columns, (100, 7.40, 740.00, '供应商丙', '采购乙'))),
+        'D1': dict(zip(columns, (5, 6.67, 33.35, '供应商甲', '采购甲'))),
+    }
     assert list(entries['2026（内部开票）']['SKU']) == ['HZ']
 
 
