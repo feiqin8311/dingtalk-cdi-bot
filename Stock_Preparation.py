@@ -44,7 +44,7 @@ from app.services.lumiya_source_service import build_lumiya_internal_declaration
 from app.services.lumiya_source_service import split_lumiya_register_entries
 from app.services.lumiya_source_service import update_dominant_source_display
 from app.services.register_service import check_invoice_number_in_sheet as shared_check_invoice_number_in_sheet
-from app.services.register_service import expand_ezarc_internal_skus
+from app.services.register_service import build_ezarc_external_register, ezarc_internal_declarations
 from app.services.register_service import find_last_data_row_ws as shared_find_last_data_row_ws
 from app.renderers.common import ensure_default_sheet_removed, finalize_workbook_page_setup
 from app.renderers.detailed_list import render_detailed_list
@@ -3147,23 +3147,23 @@ class CustomsDeclaration:
     def _build_ezarc_internal_register(self):
         items, summaries = self._ezarc_register_data
         internal = items.loc[~items['外部开票']]
-        rows = expand_ezarc_internal_skus(internal, _STOCK_DECLARATION_KEYS, summaries, '备货数量')
         invoice_number = self.shipping_details.get('invoice_number')
         if not invoice_number:
             raise ValueError('发票号为空，无法登记报关开票，请检查轨迹信息（新版）的查询单号。')
-        rows = rows.assign(
+        details = internal.assign(
             报关渠道='海外仓', 合同号=invoice_number, 出口日期='', 预录单编号='',
-            店铺=self._normalize_stock_shop(rows['品牌']), 数量=rows['备货数量'],
-            币别=self.shipping_details.get('currency', 'USD'),
+            店铺=self._normalize_stock_shop(internal['品牌']),
         )
-        rows['报关方式（9710/一般贸易）'] = 9710
-        rows['成交方式(FOB/CIF/CFR)'] = 'CFR'
-        rows['开票/报关品名'] = rows['报关中文品名']
-        return rows[[
+        details['报关方式（9710/一般贸易）'] = 9710
+        details['成交方式(FOB/CIF/CFR)'] = 'CFR'
+        details = details[[
             '报关渠道', '合同号', '出口日期', '预录单编号', '报关方式（9710/一般贸易）', '成交方式(FOB/CIF/CFR)',
-            '店铺', '报关中文品名', 'SKU', '备货数量', '开票/报关品名', '英文品名', 'HS CODE', '数量', '单位',
-            '申报单价', '总价', '币别',
+            '店铺', '报关中文品名', 'SKU', '备货数量',
         ]].reset_index(drop=True)
+        declarations = ezarc_internal_declarations(
+            internal, _STOCK_DECLARATION_KEYS, summaries, '备货数量', self.shipping_details.get('currency', 'USD'),
+        )
+        return pd.concat([details, declarations], axis=1)
 
     def _build_ezarc_register_entries(self, register_filepath):
         items, summaries = self._ezarc_register_data
@@ -3175,23 +3175,12 @@ class CustomsDeclaration:
             internal = self._build_ezarc_internal_register()
             entries.append((internal, register_filepath, '2026（内部开票）', internal['店铺'].iloc[0]))
 
-        def join_labels(values):
-            labels = values.dropna().astype(str).str.strip()
-            return '、'.join(dict.fromkeys(label for label in labels if label))
-
-        external_rows = []
-        currency = self.shipping_details.get('currency', 'USD')
-        for key, rows in items.loc[items['外部开票']].groupby(_STOCK_DECLARATION_KEYS):
-            summary = summaries.loc[key, :]
-            external_rows.append([
-                '海外仓', invoice_number, '', '', 9710, 'EZARC', key[0], join_labels(rows['SKU']),
-                summary['HS CODE'], summary['备货数量'], summary['单位'], summary['申报单价'], summary['总价'],
-                currency, join_labels(rows['供应商名称']), join_labels(rows['采购员']),
-            ])
-        if external_rows:
-            columns = ['报关渠道', '合同号', '出口日期', '预录单编号', '报关方式', '品牌', '品名', 'SKU',
-                       'HS编码', '数量', '单位', '单价', '总价', '币别', '供应商名称', '采购员']
-            entries.append((pd.DataFrame(external_rows, columns=columns), register_filepath, '2026（外部开票）', 'EZARC'))
+        external = build_ezarc_external_register(
+            items.loc[items['外部开票']], _STOCK_DECLARATION_KEYS, summaries, '备货数量',
+            channel='海外仓', invoice=invoice_number, brand='EZARC', currency=self.shipping_details.get('currency', 'USD'),
+        )
+        if not external.empty:
+            entries.append((external, register_filepath, '2026（外部开票）', 'EZARC'))
         return entries
 
     def build_invoicing_register_df(self, invoice_filepath: str, product_filepath: str,

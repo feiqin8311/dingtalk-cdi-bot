@@ -330,7 +330,7 @@ class StockLclBoxCountTests(unittest.TestCase):
 
 
 class StockInternalInvoiceTests(unittest.TestCase):
-    def test_writes_each_sku_with_its_declaration_group_price_in_both_modes(self):
+    def test_keeps_internal_details_and_declaration_columns_separate_in_both_modes(self):
         sheet_name = '2026（内部开票）'
         for lcl in (False, True):
             with self.subTest(lcl=lcl), tempfile.TemporaryDirectory() as tmp:
@@ -389,12 +389,16 @@ class StockInternalInvoiceTests(unittest.TestCase):
                 try:
                     sheet = workbook[sheet_name]
                     rows = list(sheet.iter_rows(min_row=2, values_only=True))
-                    self.assertEqual([row[:2] for row in rows], [('海外仓', 'STOCK-TEST'), ('海外仓', None), ('海外仓', None)])
-                    self.assertIn('B2:B4', sheet.merged_cells)
-                    self.assertEqual([row[6:] for row in rows], [
-                        ('EZARC', '锯片', 'X', 10, '锯片', 'Saw Blade', '8202911000', 10, '套', 5.26, 52.60, 'USD'),
-                        ('EZARC', '锯片', 'Y', 10, '锯片', 'Saw Blade', '8202911000', 10, '套', 5.26, 52.60, 'USD'),
-                        ('TOLESA', '锯片', 'Z', 5, '锯片', 'Saw Blade', '8202911000', 5, '套', 8.10, 40.50, 'USD'),
+                    self.assertEqual([row[:2] for row in rows], [('海外仓', 'STOCK-TEST')] + [('海外仓', None)] * 3)
+                    self.assertIn('B2:B5', sheet.merged_cells)
+                    self.assertEqual([row[6:10] for row in rows], [
+                        ('EZARC', '锯片', 'X', 4), ('EZARC', '锯片', 'X', 6),
+                        ('EZARC', '锯片', 'Y', 10), ('TOLESA', '锯片', 'Z', 5),
+                    ])
+                    self.assertEqual([row[10:18] for row in rows], [
+                        ('锯片', 'Saw Blade', '8202911000', 20, '套', 5.26, 105.20, 'USD'),
+                        ('锯片', 'Saw Blade', '8202911000', 5, '套', 8.10, 40.50, 'USD'),
+                        (None,) * 8, (None,) * 8,
                     ])
                 finally:
                     workbook.close()
@@ -477,9 +481,11 @@ class StockEzarcSourceTests(unittest.TestCase):
 
                 book = load_workbook(register_path, data_only=True)
                 try:
-                    internal = next(book[internal_sheet].iter_rows(min_row=2, values_only=True))
+                    internal = list(book[internal_sheet].iter_rows(min_row=2, values_only=True))
                     external = next(book[external_sheet].iter_rows(min_row=2, values_only=True))
-                    self.assertEqual((internal[1], internal[8:10], internal[16]), (ticket, ('801103', 6), 43.5))
+                    self.assertEqual([(row[1], row[8:10], row[13], row[16]) for row in internal], [
+                        (ticket, ('801103', 4), 6, 43.5), (None, ('801103', 2), None, None),
+                    ])
                     self.assertEqual((external[1], external[7], external[9], external[12:16]),
                                      (ticket, '801103', 4, (29, 'USD', '海联测试', '测试采购员')))
                 finally:

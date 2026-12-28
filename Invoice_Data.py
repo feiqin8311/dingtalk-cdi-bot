@@ -47,7 +47,7 @@ from app.services.lumiya_source_service import build_lumiya_external_declaration
 from app.services.lumiya_source_service import build_lumiya_internal_declaration_register
 from app.services.lumiya_source_service import split_lumiya_register_entries
 from app.services.lumiya_source_service import update_dominant_source_display
-from app.services.register_service import expand_ezarc_internal_skus
+from app.services.register_service import build_ezarc_external_register, ezarc_internal_declarations
 from app.services.shipping_register_service import append_shipping_register
 from app.renderers.common import ensure_default_sheet_removed, finalize_workbook_page_setup
 from app.renderers.detailed_list import render_detailed_list
@@ -196,7 +196,6 @@ class CustomsDeclaration:
         self.ezarc_maintenance_path = maintenance_path if maintenance_path is not None else ezarc_maintenance_path()
         self.ezarc_maintenance_update = None
         self.ezarc_source_rows = None
-        self.ezarc_internal_sku_rows = None
         self.packing_list_df = None
         self.us_lcl_packing_totals = None
         self._excel_cache = ExcelCache()
@@ -832,7 +831,6 @@ class CustomsDeclaration:
         self.lcl_flag = True
         self.ezarc_maintenance_update = None
         self.ezarc_source_rows = None
-        self.ezarc_internal_sku_rows = None
         self.packing_list_df = None
         self.us_lcl_packing_totals = None
         if lcl_us:
@@ -888,9 +886,7 @@ class CustomsDeclaration:
         # 新增是否含金刚石列
         merge_df['是否含金刚石'] = merge_df['材质'].str.contains('金刚石', na=False)
 
-        declaration_group_cols = _NON_LCL_DECLARATION_KEYS
-        if self.shipping_details.get('brand') == 'EZARC':
-            self.ezarc_internal_sku_rows = merge_df[['SKU', '发货数量', *declaration_group_cols]].copy()
+        declaration_group_cols = ['报关中文品名', '是否含金刚石', '境内货源地', '境内货源地显示']
 
         # 根据报关中文品名、是否含金刚石、境内货源地进行分组，汇总发货数量、总PCS、申报总价、总体积、箱数
         sum_df = merge_df.groupby(declaration_group_cols).agg({
@@ -1184,8 +1180,6 @@ class CustomsDeclaration:
             if any(item.external for item in allocations.values()):
                 rows = split_ezarc_rows(rows, allocations, fields=(), split_cartons=False)
                 self.ezarc_source_rows = rows
-            else:
-                self.ezarc_internal_sku_rows = rows[['SKU', '发货数量', *_NON_LCL_DECLARATION_KEYS]].copy()
 
         weight = pd.to_numeric(rows['单品毛重(g)'], errors='coerce')
         invalid = ~np.isfinite(weight) | (weight <= 0)
@@ -1248,7 +1242,6 @@ class CustomsDeclaration:
         self.lcl_flag = False
         self.ezarc_maintenance_update = None
         self.ezarc_source_rows = None
-        self.ezarc_internal_sku_rows = None
         self.packing_list_df = None
         self.us_lcl_packing_totals = None
         use_maintenance = self.shipping_details.get('brand') == 'EZARC'
@@ -1359,8 +1352,6 @@ class CustomsDeclaration:
                 physical = self._summarize_non_lcl(merge_df, product_df)
                 self.ezarc_source_rows = split_ezarc_rows(merge_df, allocations)
                 merge_df = self.ezarc_source_rows
-            else:
-                self.ezarc_internal_sku_rows = merge_df[['SKU', '发货数量', *_NON_LCL_DECLARATION_KEYS]].copy()
 
         result_df = self._summarize_non_lcl(merge_df, product_df)
         if physical is None:
@@ -3013,55 +3004,37 @@ class CustomsDeclaration:
             register_df = register_df.reset_index(drop=True)
         return register_df, register_filepath, sheet_name, brand, original_rows
 
-    def _build_ezarc_internal_register(self, items, keys, summaries):
-        rows = expand_ezarc_internal_skus(items, keys, summaries, '发货数量')
-        rows = rows.rename(columns={'报关中文品名': '品名', '英文品名': '品名(英文）',
-                                    'HS CODE': '商品编码', '单位': '开票单位', '申报单价': '单价'})
-        rows = rows.assign(
-            报关渠道='亚马逊', 合同号=self.shipping_details['invoice_number'], 出口日期='', 预录单编号='',
-            报关方式=9710, 成交方式='CFR', 品牌=self.shipping_details['brand'],
-            数量=rows['发货数量'], 币别=self.shipping_details.get('currency', 'USD'),
-        )
-        rows['开票/报关品名'] = rows['品名']
-        return rows[[
-            '报关渠道', '合同号', '出口日期', '预录单编号', '报关方式', '成交方式', '品牌', '品名', 'SKU', '发货数量',
-            '开票/报关品名', '品名(英文）', '商品编码', '数量', '开票单位', '单价', '总价', '币别',
-        ]].reset_index(drop=True)
-
     def _build_ezarc_register_entries(self, register_filepath):
-        source_rows = self.ezarc_source_rows
+        rows = self.ezarc_source_rows.sort_values('SKU')
         brand = self.shipping_details['brand']
-        keys = _US_LCL_DECLARATION_KEYS if source_rows is not None and self.lcl_flag else _NON_LCL_DECLARATION_KEYS
-        summaries = self.result_df.drop_duplicates(keys).set_index(keys)
-        if source_rows is None:
-            items = self.ezarc_internal_sku_rows
-            internal = self._build_ezarc_internal_register(items, keys, summaries)
-            return [(internal, register_filepath, '2026（内部开票）', brand, len(items))]
-
-        rows = source_rows.sort_values('SKU')
-        entries = []
-        internal_items = rows.loc[~rows['外部开票']]
-        if not internal_items.empty:
-            internal = self._build_ezarc_internal_register(internal_items, keys, summaries)
-            entries.append((internal, register_filepath, '2026（内部开票）', brand, len(rows)))
-
         invoice = self.shipping_details['invoice_number']
         currency = self.shipping_details.get('currency', 'USD')
         common = ['报关渠道', '合同号', '出口日期', '预录单编号', '报关方式']
+        keys = _US_LCL_DECLARATION_KEYS if self.lcl_flag else _NON_LCL_DECLARATION_KEYS
+        summaries = self.result_df.drop_duplicates(keys).set_index(keys)
+        entries = []
 
-        def join_labels(values):
-            labels = values.dropna().astype(str).str.strip()
-            return '、'.join(dict.fromkeys(label for label in labels if label))
+        internal_items = rows.loc[~rows['外部开票']]
+        if not internal_items.empty:
+            columns = common + ['成交方式', '品牌', '品名', 'SKU', '发货数量']
+            details = pd.DataFrame([
+                ['亚马逊', invoice, '', '', 9710, 'CFR', brand, name, sku, qty]
+                for name, sku, qty in internal_items[['报关中文品名', 'SKU', '发货数量']].itertuples(index=False, name=None)
+            ], columns=columns)
 
-        external = []
-        for key, items in rows.loc[rows['外部开票']].groupby(keys):
-            group = summaries.loc[key, :]
-            external.append(['亚马逊', invoice, '', '', 9710, brand, key[0], join_labels(items['SKU']), group['HS CODE'],
-                             group['发货数量'], group['单位'], group['申报单价'], group['总价'], currency,
-                             join_labels(items['供应商名称']), join_labels(items['采购员'])])
-        if external:
-            columns = common + ['品牌', '品名', 'SKU', 'HS编码', '数量', '单位', '单价', '总价', '币别', '供应商名称', '采购员']
-            entries.append((pd.DataFrame(external, columns=columns), register_filepath, '2026（外部开票）', brand, len(rows)))
+            # 按旧版布局独立填充右侧汇总区：沿用报关单顺序，不按左侧 SKU 所在行对齐。
+            declaration = ezarc_internal_declarations(internal_items, keys, summaries, '发货数量', currency).rename(
+                columns={'英文品名': '品名(英文）', 'HS CODE': '商品编码', '单位': '开票单位', '申报单价': '单价'}
+            )
+            internal = pd.concat([details, declaration], axis=1)
+            entries.append((internal, register_filepath, '2026（内部开票）', brand, len(rows)))
+
+        external = build_ezarc_external_register(
+            rows.loc[rows['外部开票']], keys, summaries, '发货数量',
+            channel='亚马逊', invoice=invoice, brand=brand, currency=currency,
+        )
+        if not external.empty:
+            entries.append((external, register_filepath, '2026（外部开票）', brand, len(rows)))
         return entries
 
     def build_invoicing_register_entries(
@@ -3069,7 +3042,7 @@ class CustomsDeclaration:
             easycan_register_filepath: str, sutong_register_filepath: str, liulang_register_filepath: str,
             jiangsheng_register_filepath: str) -> list[tuple[pd.DataFrame, str, str, str, int]]:
         """构建报关开票登记写入项，按规则分流内外部开票。"""
-        if self.ezarc_source_rows is not None or self.ezarc_internal_sku_rows is not None:
+        if self.ezarc_source_rows is not None:
             return self._build_ezarc_register_entries(easycan_register_filepath)
         register_df, register_filepath, sheet_name, brand, original_rows = self.build_invoicing_register_df(
             invoice_filepath, product_filepath, lumiya_register_filepath, easycan_register_filepath,
